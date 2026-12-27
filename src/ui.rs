@@ -1623,10 +1623,13 @@ impl Render for Shell {
             .cursor(CursorStyle::Arrow)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                     // Leaves the search field, so space controls playback again.
                     window.focus(&this.focus, cx);
-                    cx.stop_propagation();
+                    // Only the resize margin must not get it, Windows needs it to move the window.
+                    if floats {
+                        cx.stop_propagation();
+                    }
                 }),
             )
             .child(self.title_bar(window.scale_factor(), cx))
