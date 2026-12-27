@@ -338,6 +338,9 @@ impl Shell {
     fn open(&mut self, source: Source, cx: &mut Context<Self>) {
         if source.key() != self.source.key() {
             self.history.push(self.source.clone());
+        } else if !matches!(self.body, Body::Message(_)) {
+            // Already here, only a page that failed is worth another try.
+            return;
         }
         self.show(source, cx);
     }
@@ -834,11 +837,10 @@ impl Shell {
                 .child(self.playlist_grid(playlists, 0, cx))
                 .into_any_element(),
         };
-        // Typing on in the search must not restart the motion.
-        let motion = match (&self.body, &self.source) {
-            (Body::Loading, _) => "loading".to_owned(),
-            (_, Source::Search { filter, .. }) => format!("search:{filter:?}"),
-            _ => self.source.key(),
+        // Once per page: neither typing on in the search nor the arriving songs restart the motion.
+        let motion = match &self.source {
+            Source::Search { filter, .. } => format!("search:{filter:?}"),
+            source => source.key(),
         };
         let page = div()
             .flex_1()
