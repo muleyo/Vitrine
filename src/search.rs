@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::library::{Album, Artist, Image, Library, Playlist, Track, playlist_card};
 
 /// Results per request, Spotify allows no more than this for songs.
-const PAGE: usize = 50;
+pub const PAGE: usize = 50;
 const EACH_ON_ALL: usize = 10;
 const SHOWS_FIRST: usize = 10;
 const EVERYTHING: (&str, &str) =
@@ -62,6 +62,11 @@ impl Filter {
             Self::Profiles => Kind::Profiles,
             Self::Audiobooks => Kind::Audiobooks,
         })
+    }
+
+    /// What stands for this filter in the overview.
+    pub fn in_overview(self) -> Option<Kind> {
+        if self == Self::Podcasts { Some(Kind::Shows) } else { self.endless() }
     }
 
     fn from_name(name: &str) -> Option<Self> {
@@ -178,9 +183,40 @@ pub struct Found {
     pub order: Vec<Filter>,
     /// Where the next page starts, missing at the end of the results.
     pub next: HashMap<Kind, usize>,
+    /// What came in below the overview: the kind and how many of it there were then.
+    pub blocks: Vec<(Filter, usize)>,
 }
 
 impl Found {
+    pub fn amount(&self, filter: Filter) -> usize {
+        match filter {
+            Filter::All => 0,
+            Filter::Playlists => self.playlists.len(),
+            Filter::Songs => self.songs.len(),
+            Filter::Artists => self.artists.len(),
+            Filter::Albums => self.albums.len(),
+            Filter::Podcasts => self.shows.len(),
+            Filter::Profiles => self.profiles.len(),
+            Filter::Audiobooks => self.audiobooks.len(),
+        }
+    }
+
+    /// The kinds take turns, so none has to wait for the end of another.
+    pub fn next_in_overview(&self) -> Option<Kind> {
+        let last = self.blocks.last().and_then(|(last, _)| self.order.iter().position(|f| f == last));
+        let start = last.map_or(0, |at| at + 1);
+        let turns = self.order.iter().cycle().skip(start).take(self.order.len());
+        turns.filter_map(|f| f.in_overview()).find(|kind| self.next.contains_key(kind))
+    }
+
+    /// Adds a page to the end of the overview.
+    pub fn append_below(&mut self, kind: Kind, more: Self) {
+        self.append(more);
+        let Some(filter) = self.order.iter().copied().find(|f| f.in_overview() == Some(kind)) else { return };
+        // Kept even when nothing new came, or the same kind would be asked again.
+        self.blocks.push((filter, self.amount(filter)));
+    }
+
     /// Pages can overlap, so what is already there is left out.
     pub fn append(&mut self, more: Self) {
         extend(&mut self.playlists, more.playlists, |p| &p.uri);
@@ -234,8 +270,8 @@ impl Library {
         }
     }
 
-    pub async fn find_more(&self, text: &str, kind: Kind, offset: usize) -> Result<Found> {
-        self.find_page(text, kind, offset, PAGE).await
+    pub async fn find_more(&self, text: &str, kind: Kind, offset: usize, limit: usize) -> Result<Found> {
+        self.find_page(text, kind, offset, limit).await
     }
 
     async fn find_page(&self, text: &str, kind: Kind, offset: usize, limit: usize) -> Result<Found> {
@@ -258,8 +294,9 @@ impl Library {
         for kind in Kind::ALL {
             found.read(kind, &parts[kind.part()], &mut named);
         }
-        found.next.clear();
         found.order = order(&parts["chipOrder"]);
+        // The overview is only a taste, below it every kind goes on from its start.
+        found.next = found.order.iter().filter_map(|f| Some((f.in_overview()?, 0))).collect();
         if let Some(best) = cards(&parts["topResultsV2"]).next() {
             found.top = match best["__typename"].as_str() {
                 Some("Track" | "Episode") => {
@@ -409,6 +446,30 @@ mod tests {
         let names: Vec<_> = first.playlists.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["a", "b", "c"]);
         assert!(first.next.is_empty());
+    }
+
+    #[test]
+    fn below_the_overview_every_kind_gets_its_turn_until_the_end() {
+        let page = |ids: &[&str], next: Option<usize>| {
+            let playlists = ids.iter().map(|id| Playlist { uri: (*id).into(), ..Default::default() }).collect();
+            Found { playlists, next: next.map(|n| (Kind::Playlists, n)).into_iter().collect(), ..Default::default() }
+        };
+        let mut found = Found {
+            order: vec![Filter::Playlists, Filter::Songs],
+            next: [(Kind::Playlists, 0), (Kind::Songs, 0)].into(),
+            ..page(&["a"], None)
+        };
+        found.next = [(Kind::Playlists, 0), (Kind::Songs, 0)].into();
+        assert_eq!(found.next_in_overview(), Some(Kind::Playlists));
+        found.next.remove(&Kind::Playlists);
+        found.append_below(Kind::Playlists, page(&["a", "b"], Some(20)));
+        assert_eq!((found.blocks.last(), found.next_in_overview()), (Some(&(Filter::Playlists, 2)), Some(Kind::Songs)));
+        found.next.remove(&Kind::Songs);
+        found.append_below(Kind::Songs, Found::default());
+        assert_eq!(found.next_in_overview(), Some(Kind::Playlists));
+        found.next.remove(&Kind::Playlists);
+        found.append_below(Kind::Playlists, page(&["c"], None));
+        assert_eq!(found.next_in_overview(), None);
     }
 
     #[test]

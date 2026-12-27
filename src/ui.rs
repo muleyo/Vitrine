@@ -165,6 +165,10 @@ pub struct Shell {
     filter_order: Vec<Filter>,
     /// True while the results on screen belong to the previous search.
     searching: bool,
+    /// A page for the end of the overview is on its way.
+    finding: bool,
+    /// So many blocks below the overview have a known height at the current width.
+    measured: Cell<usize>,
     scroll: UniformListScrollHandle,
     list_motion: Smooth,
     page_motion: Smooth,
@@ -271,6 +275,8 @@ impl Shell {
             columns: 4,
             filter_order: Filter::PARTS.to_vec(),
             searching: false,
+            finding: false,
+            measured: Cell::new(0),
             scroll,
             list_motion,
             page_motion: Smooth::default(),
@@ -420,6 +426,8 @@ impl Shell {
             self.page_motion.to_top();
         }
         self.searching = matches!(source, Source::Search { .. });
+        self.finding = false;
+        self.measured.set(0);
         if !matches!(source, Source::Settings) {
             self.send(Command::Open(source));
         }
@@ -465,6 +473,7 @@ impl Shell {
                     (Body::Tracks { uris: old, .. }, Content::Tracks { uris: new, .. }) if **old == *new);
                 if !unchanged {
                     self.searching = false;
+                    self.measured.set(0);
                     if let Content::Search(found) = &content
                         && !found.order.is_empty()
                     {
@@ -486,9 +495,13 @@ impl Shell {
                 // A failed refresh is no reason to hide what is already there.
                 _ => self.notice = Some((message, Instant::now())),
             },
-            Event::FoundMore { key, found: more } if key == self.source.key() && !self.searching => {
+            Event::FoundMore { key, kind, found: more } if key == self.source.key() && !self.searching => {
+                self.finding = false;
                 if let Body::Search(found) = &mut self.body {
-                    found.append(more);
+                    match self.source {
+                        Source::Search { filter: Filter::All, .. } => found.append_below(kind, more),
+                        _ => found.append(more),
+                    }
                 }
             }
             Event::Content { .. } | Event::Appended { .. } | Event::FoundMore { .. } | Event::Failed { .. } => {}
@@ -856,7 +869,7 @@ impl Shell {
             .child(match &self.body {
                 Body::Loading | Body::Message(_) => body,
                 Body::Tracks { .. } => gliding(&self.list_motion, body).into_any_element(),
-                Body::Search(_) if matches!(self.source, Source::Search { filter: Filter::Songs, .. }) => {
+                Body::Search(_) if !matches!(self.source, Source::Search { filter: Filter::All | Filter::Podcasts, .. }) => {
                     gliding(&self.list_motion, body).into_any_element()
                 }
                 _ => gliding(&self.page_motion, body).into_any_element(),
@@ -1148,12 +1161,14 @@ impl Shell {
     }
 
     fn playlist_grid(&self, playlists: &[Playlist], first: usize, cx: &mut Context<Self>) -> Div {
-        grid().children(playlists.iter().enumerate().map(|(ix, playlist)| {
-            let source = Source::Playlist(playlist.clone());
-            let id = ("home-playlist", first + ix);
-            let art = playlist.cover.as_deref();
-            tile(id, self.tile_width, art, &playlist.name, playlist.owner.clone(), source, &playlist.uri, cx)
-        }))
+        grid().children(playlists.iter().enumerate().map(|(ix, playlist)| self.playlist_tile(playlist, first + ix, cx)))
+    }
+
+    fn playlist_tile(&self, playlist: &Playlist, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let source = Source::Playlist(playlist.clone());
+        let art = playlist.cover.as_deref();
+        let by = playlist.owner.clone();
+        tile(("home-playlist", ix), self.tile_width, art, &playlist.name, by, source, &playlist.uri, cx)
     }
 
     fn dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1610,7 +1625,11 @@ impl Render for Shell {
         // Sidebar, three gaps around the panels and the padding inside the page.
         let page = window.viewport_size().width - edge * 2. - SIDEBAR - GAP * 3. - px(34.);
         self.columns = columns(page);
-        self.tile_width = tile_width(page);
+        let width = tile_width(page);
+        if width != self.tile_width {
+            self.measured.set(0);
+        }
+        self.tile_width = width;
         self.find_more_near_end();
 
         let sheet = div()
@@ -1993,15 +2012,17 @@ fn glide(element: Div, id: impl Into<ElementId>, time: Duration, distance: f32) 
 }
 
 fn album_grid(albums: &[Album], width: Pixels, cx: &mut Context<Shell>) -> Div {
-    grid().children(albums.iter().enumerate().map(|(ix, album)| {
-        let source = Source::Album(album.clone());
-        let by = names(&album.artists);
-        let subtitle = match album.year {
-            Some(year) => format!("{year} · {by}"),
-            None => by,
-        };
-        tile(("album", ix), width, pick_image(&album.images, 200), &album.name, subtitle, source, &album.uri, cx)
-    }))
+    grid().children(albums.iter().enumerate().map(|(ix, album)| album_tile(album, ix, width, cx)))
+}
+
+fn album_tile(album: &Album, ix: usize, width: Pixels, cx: &mut Context<Shell>) -> Stateful<Div> {
+    let source = Source::Album(album.clone());
+    let by = names(&album.artists);
+    let subtitle = match album.year {
+        Some(year) => format!("{year} · {by}"),
+        None => by,
+    };
+    tile(("album", ix), width, pick_image(&album.images, 200), &album.name, subtitle, source, &album.uri, cx)
 }
 
 fn artist_chips(artists: &[Artist], cx: &mut Context<Shell>) -> Div {

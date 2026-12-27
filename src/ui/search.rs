@@ -1,21 +1,23 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, MouseButton, Stateful, div, prelude::*, px, uniform_list,
+    AnyElement, ClickEvent, Context, Div, FontWeight, MouseButton, Pixels, Stateful, div, prelude::*, px, uniform_list,
 };
 
 use super::{
-    Body, Shell, Source, Target, album_grid, centered, cover, grid, pill, right_click, scroller, section,
+    Body, GAP, Shell, Source, Target, album_tile, centered, cover, grid, pill, right_click, scroller, section,
     tile,
 };
 use crate::{
     backend::Command,
-    library::{Artist, Playlist, names, pick_image},
-    search::{Filter, Found, Kind, Profile, Show, Top},
+    library::{Playlist, names, pick_image},
+    search::{Filter, Found, Kind, PAGE, Show, Top},
     theme,
 };
 
 const SONGS_ON_ALL: usize = 5;
+/// Smaller pages below the overview, so the kinds change more often.
+const BELOW: usize = 20;
 /// More results are fetched this long before the end comes into view.
 const AHEAD: f32 = 1200.;
 
@@ -50,7 +52,7 @@ impl Shell {
         let count = match filter {
             Filter::All => usize::from(found.top.is_some()),
             Filter::Podcasts => found.shows.len() + found.episodes.len(),
-            part => amount(found, part),
+            part => found.amount(part),
         };
         if count == 0 {
             return centered(if self.searching { "Loading" } else { "No matches" }).into_any_element();
@@ -76,7 +78,7 @@ impl Shell {
             .into_any_element(),
             Filter::Podcasts => scroller("found-podcasts", &self.page_motion)
                 .when(!found.shows.is_empty(), |d| {
-                    d.child(section("Shows")).child(self.show_tiles(&found.shows, cx))
+                    d.child(section("Shows")).child(grid().children(self.found_tiles(found, Filter::Podcasts, 0..usize::MAX, cx)))
                 })
                 .when(found.next.contains_key(&Kind::Shows), |d| {
                     d.child(div().flex_none().flex().child(pill("more-shows", "More shows").on_click(
@@ -90,17 +92,42 @@ impl Shell {
                     d.child(section("Episodes")).children(self.loose_rows(&found.episodes, None, cx))
                 })
                 .into_any_element(),
-            part => scroller("found-part", &self.page_motion)
-                .child(self.found_tiles(found, part, usize::MAX, cx))
-                .into_any_element(),
+            // Row by row, hundreds of covers at once would stutter.
+            part => uniform_list(
+                "found-part",
+                found.amount(part).div_ceil(self.columns),
+                cx.processor(move |this, rows: Range<usize>, _, cx| {
+                    let Body::Search(found) = &this.body else { return Vec::new() };
+                    let columns = this.columns;
+                    let near_end = (rows.end + 4) * columns >= found.amount(part);
+                    let drawn = rows
+                        .map(|row| {
+                            let tiles = this.found_tiles(found, part, row * columns..(row + 1) * columns, cx);
+                            div().flex().gap(GAP).pb(GAP).children(tiles)
+                        })
+                        .collect();
+                    if near_end && let Some(kind) = part.endless() {
+                        this.find_more(kind);
+                    }
+                    drawn
+                }),
+            )
+            .track_scroll(&self.scroll)
+            .size_full()
+            .into_any_element(),
         }
     }
 
     fn found_everything(&self, found: &Found, cx: &mut Context<Self>) -> AnyElement {
-        let mut page = scroller("found-all", &self.page_motion).children(found.top.as_ref().map(|top| top_card(top, cx)));
+        let mut overview = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .children(found.top.as_ref().map(|top| top_card(top, cx)));
         for filter in &found.order {
             let filter = *filter;
-            if amount(found, filter) == 0 {
+            if found.amount(filter) == 0 {
                 continue;
             }
             let heading = div()
@@ -124,51 +151,92 @@ impl Shell {
                             }
                         })),
                 );
-            page = page.child(heading);
-            page = if filter == Filter::Songs {
-                let songs = &found.songs[..found.songs.len().min(SONGS_ON_ALL)];
-                page.children(self.loose_rows(songs, None, cx))
-            } else {
-                page.child(self.found_tiles(found, filter, self.columns, cx))
-            };
+            let first = self.found_block(found, filter, 0..self.in_overview(filter), cx);
+            overview = overview.child(heading).children(first);
         }
+        let mut page = scroller("found-all", &self.page_motion).child(overview);
+        for (at, (filter, until)) in found.blocks.iter().enumerate() {
+            // Thousands of covers would make every frame slow, out of view a block only keeps its place.
+            if let Some(height) = self.height_out_of_view(at) {
+                page = page.child(div().flex_none().h(height));
+                continue;
+            }
+            let before = found.blocks[..at].iter().rev().find(|(f, _)| f == filter);
+            let from = before.map_or(self.in_overview(*filter), |(_, until)| *until);
+            let goes_on = at > 0 && found.blocks[at - 1].0 == *filter;
+            page = page.child(div().flex_none().flex().flex_col().gap_3().when(from < *until, |d| {
+                d.when(!goes_on, |d| d.child(section(format!("More {}", filter.label().to_lowercase()))))
+                    .children(self.found_block(found, *filter, from..*until, cx))
+            }));
+        }
+        self.measured.set(found.blocks.len());
         page.into_any_element()
     }
 
-    fn found_tiles(&self, found: &Found, filter: Filter, most: usize, cx: &mut Context<Self>) -> Div {
-        match filter {
-            Filter::Playlists => self.playlist_grid(first(&found.playlists, most), 0, cx),
-            Filter::Artists => self.artist_tiles(first(&found.artists, most), cx),
-            Filter::Albums => album_grid(first(&found.albums, most), self.tile_width, cx),
-            Filter::Podcasts => self.show_tiles(first(&found.shows, most), cx),
-            Filter::Profiles => self.profile_tiles(first(&found.profiles, most), cx),
-            Filter::Audiobooks => self.show_tiles(first(&found.audiobooks, most), cx),
-            Filter::All | Filter::Songs => div(),
+    fn height_out_of_view(&self, block: usize) -> Option<Pixels> {
+        if block >= self.measured.get() {
+            return None;
         }
+        let handle = self.page_motion.handle();
+        // The overview comes first.
+        let (own, view) = (handle.bounds_for_item(block + 1)?, handle.bounds());
+        let top = own.top() + handle.offset().y - view.top();
+        let screen = view.size.height;
+        (top + own.size.height < -screen || top > screen * 2.).then_some(own.size.height)
     }
 
-    fn artist_tiles(&self, artists: &[Artist], cx: &mut Context<Self>) -> Div {
-        grid().children(artists.iter().enumerate().map(|(ix, artist)| {
-            let source = Source::Artist(artist.clone());
-            let image = pick_image(&artist.images, 200);
-            tile(("found-artist", ix), self.tile_width, image, &artist.name, "Artist".into(), source, &artist.uri, cx)
-        }))
+    /// How many of each kind the overview shows.
+    fn in_overview(&self, filter: Filter) -> usize {
+        if filter == Filter::Songs { SONGS_ON_ALL } else { self.columns }
     }
 
-    fn show_tiles(&self, shows: &[Show], cx: &mut Context<Self>) -> Div {
-        grid().children(shows.iter().enumerate().map(|(ix, show)| {
-            let source = Source::Show(show.clone());
-            let id = (if show.audiobook { "found-book" } else { "found-show" }, ix);
-            tile(id, self.tile_width, show.cover.as_deref(), &show.name, show.by.clone(), source, &show.uri, cx)
-        }))
+    fn found_block(
+        &self,
+        found: &Found,
+        filter: Filter,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        if filter == Filter::Songs {
+            let rows = self.song_rows(&found.songs, range, cx).into_iter();
+            return rows.map(IntoElement::into_any_element).collect();
+        }
+        vec![grid().children(self.found_tiles(found, filter, range, cx)).into_any_element()]
     }
 
-    fn profile_tiles(&self, profiles: &[Profile], cx: &mut Context<Self>) -> Div {
-        grid().children(profiles.iter().enumerate().map(|(ix, profile)| {
-            let source = Source::Profile(profile.clone());
-            let image = profile.cover.as_deref();
-            tile(("found-profile", ix), self.tile_width, image, &profile.name, "Profile".into(), source, &profile.uri, cx)
-        }))
+    /// The tiles of one kind, numbered by their place so they stay themselves in every block.
+    fn found_tiles(
+        &self,
+        found: &Found,
+        filter: Filter,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Stateful<Div>> {
+        let width = self.tile_width;
+        let range = range.start..range.end.min(found.amount(filter));
+        range
+            .filter_map(|ix| {
+                Some(match filter {
+                    Filter::Playlists => self.playlist_tile(found.playlists.get(ix)?, ix, cx),
+                    Filter::Albums => album_tile(found.albums.get(ix)?, ix, width, cx),
+                    Filter::Podcasts => show_tile(found.shows.get(ix)?, ix, width, cx),
+                    Filter::Audiobooks => show_tile(found.audiobooks.get(ix)?, ix, width, cx),
+                    Filter::Artists => {
+                        let artist = found.artists.get(ix)?;
+                        let (source, image) = (Source::Artist(artist.clone()), pick_image(&artist.images, 200));
+                        let id = ("found-artist", ix);
+                        tile(id, width, image, &artist.name, "Artist".into(), source, &artist.uri, cx)
+                    }
+                    Filter::Profiles => {
+                        let profile = found.profiles.get(ix)?;
+                        let (source, image) = (Source::Profile(profile.clone()), profile.cover.as_deref());
+                        let id = ("found-profile", ix);
+                        tile(id, width, image, &profile.name, "Profile".into(), source, &profile.uri, cx)
+                    }
+                    Filter::All | Filter::Songs => return None,
+                })
+            })
+            .collect()
     }
 
     /// Asks for the next page, once per page.
@@ -176,42 +244,43 @@ impl Shell {
         if self.searching {
             return;
         }
-        let Source::Search { text, .. } = &self.source else { return };
+        let Source::Search { text, filter } = &self.source else { return };
         let Body::Search(found) = &mut self.body else { return };
         if let Some(offset) = found.next.remove(&kind) {
+            let limit = if *filter == Filter::All { BELOW } else { PAGE };
             let (key, text) = (self.source.key(), text.clone());
-            self.send(Command::FindMore { key, text, kind, offset });
+            self.send(Command::FindMore { key, text, kind, offset, limit });
         }
     }
 
     /// Called before drawing, so results keep coming while the page is scrolled.
     pub(super) fn find_more_near_end(&mut self) {
         let Source::Search { filter, .. } = self.source else { return };
-        // The song list knows its visible rows and asks by itself.
-        let Some(kind) = filter.endless().filter(|k| *k != Kind::Songs) else { return };
         let handle = self.page_motion.handle();
         let left = f32::from(handle.max_offset().y) + f32::from(handle.offset().y);
-        if left < AHEAD {
-            self.find_more(kind);
+        if left >= AHEAD {
+            return;
+        }
+        match filter {
+            // One after the other, or the blocks would arrive in any order.
+            Filter::All if !self.finding => {
+                let next = if let Body::Search(found) = &self.body { found.next_in_overview() } else { None };
+                if let Some(kind) = next.filter(|_| !self.searching) {
+                    self.finding = true;
+                    self.find_more(kind);
+                }
+            }
+            Filter::Podcasts => self.find_more(Kind::Episodes),
+            // The others know their visible rows and ask by themselves.
+            _ => {}
         }
     }
 }
 
-fn first<T>(list: &[T], most: usize) -> &[T] {
-    &list[..list.len().min(most)]
-}
-
-fn amount(found: &Found, filter: Filter) -> usize {
-    match filter {
-        Filter::All => 0,
-        Filter::Playlists => found.playlists.len(),
-        Filter::Songs => found.songs.len(),
-        Filter::Artists => found.artists.len(),
-        Filter::Albums => found.albums.len(),
-        Filter::Podcasts => found.shows.len(),
-        Filter::Profiles => found.profiles.len(),
-        Filter::Audiobooks => found.audiobooks.len(),
-    }
+fn show_tile(show: &Show, ix: usize, width: Pixels, cx: &mut Context<Shell>) -> Stateful<Div> {
+    let id = (if show.audiobook { "found-book" } else { "found-show" }, ix);
+    let source = Source::Show(show.clone());
+    tile(id, width, show.cover.as_deref(), &show.name, show.by.clone(), source, &show.uri, cx)
 }
 
 fn top_card(top: &Top, cx: &mut Context<Shell>) -> Stateful<Div> {

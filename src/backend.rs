@@ -105,7 +105,7 @@ pub enum Command {
     Crossfade(soloist::Crossfade),
     SignOut,
     Open(Source),
-    FindMore { key: String, text: String, kind: Kind, offset: usize },
+    FindMore { key: String, text: String, kind: Kind, offset: usize, limit: usize },
     More { key: String, uris: Vec<String> },
     PlayContext { uri: String, track: Option<String>, shuffle: bool },
     /// Goes on where the last run ended.
@@ -167,7 +167,7 @@ pub enum Event {
     Content { key: String, content: Content },
     /// `uris` is the part of the list these tracks belong to.
     Appended { key: String, uris: Vec<String>, tracks: Vec<Track> },
-    FoundMore { key: String, found: Found },
+    FoundMore { key: String, kind: Kind, found: Found },
     Failed { key: String, message: String },
     Queue(Vec<Track>),
     Devices(Vec<Device>),
@@ -336,20 +336,25 @@ pub fn spawn(runtime: &tokio::runtime::Handle) -> (Commands, Events) {
 }
 
 impl Command {
+    /// Everything else is a lookup. One missing here is answered with an error, not dropped.
     fn is_playback(&self) -> bool {
-        !matches!(
+        matches!(
             self,
-            Self::Connect(_)
-                | Self::SetUpSoloist { .. }
-                | Self::SoundSettings { .. }
-                | Self::Open(_)
-                | Self::More { .. }
-                | Self::SetSaved { .. }
-                | Self::AddToPlaylist { .. }
-                | Self::RemoveFromPlaylist { .. }
-                | Self::CreatePlaylist { .. }
-                | Self::RenamePlaylist { .. }
-                | Self::KeepPlaylist { .. }
+            Self::PlayContext { .. }
+                | Self::Resume(_)
+                | Self::Play
+                | Self::Pause
+                | Self::PlayPause
+                | Self::Next
+                | Self::Previous
+                | Self::Seek(_)
+                | Self::Volume(_)
+                | Self::Shuffle(_)
+                | Self::Repeat { .. }
+                | Self::Enqueue(_)
+                | Self::MoveTo(_)
+                | Self::SignOut
+                | Self::Shutdown
         )
     }
 }
@@ -620,10 +625,13 @@ impl Backend {
                     Err(e) => Event::Failed { key, message: e.to_string() },
                 }
             }
-            Command::FindMore { key, text, kind, offset } => match self.find_more(&text, kind, offset).await {
-                Ok(found) => Event::FoundMore { key, found },
-                Err(e) => Event::Notice(e.to_string()),
-            },
+            Command::FindMore { key, text, kind, offset, limit } => {
+                let found = self.find_more(&text, kind, offset, limit).await.unwrap_or_else(|e| {
+                    self.emit(Event::Notice(e.to_string()));
+                    Found::default()
+                });
+                Event::FoundMore { key, kind, found }
+            }
             Command::More { key, uris } => match self.more(&uris).await {
                 Ok(tracks) => Event::Appended { key, uris, tracks },
                 Err(e) => Event::Failed { key, message: e.to_string() },
@@ -633,8 +641,20 @@ impl Backend {
         self.emit(event);
     }
 
-    async fn find_more(&self, text: &str, kind: Kind, offset: usize) -> Result<Found> {
-        self.library().await?.find_more(text, kind, offset).await
+    async fn find_more(&self, text: &str, kind: Kind, offset: usize, limit: usize) -> Result<Found> {
+        let library = self.library().await?;
+        let mut tries = 0;
+        loop {
+            match library.find_more(text, kind, offset, limit).await {
+                // One hiccup must not end the results early.
+                Err(e) if tries < 3 => {
+                    log::warn!("more results: {e:#}");
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_secs(tries)).await;
+                }
+                answer => return answer,
+            }
+        }
     }
 
     async fn more(&self, uris: &[String]) -> Result<Vec<Track>> {
