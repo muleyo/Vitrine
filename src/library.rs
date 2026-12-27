@@ -26,12 +26,6 @@ const LIST_PAGE: usize = 500;
 /// Lookups at the same time, more would only invite a rate limit.
 const PARALLEL: usize = 6;
 
-/// Made for you and Your top mixes.
-const SHELVES: [&str; 2] =
-    ["spotify:section:0JQ5DAUnp4wcj0bCb3wh3S", "spotify:section:0JQ5DAnM3wGh0gz1MXnu89"];
-const SHELF_LIMIT: usize = 50;
-// Names a stored query on Spotify's side.
-const SHELF_QUERY: &str = "eb3fba2d388cf4fc4d696b1757a58584e9538a3b515ea742e9cc9465807340be";
 const COLLECTION_TYPE: HeaderValue =
     HeaderValue::from_static("application/vnd.collection-v2.spotify.proto");
 
@@ -80,15 +74,9 @@ pub struct Playlist {
 
 #[derive(Clone, Debug, Default)]
 pub struct ArtistPage {
+    pub artist: Artist,
     pub popular: Vec<Track>,
     pub albums: Vec<Album>,
-}
-
-/// A row of playlists Spotify puts together for this account.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Shelf {
-    pub title: String,
-    pub playlists: Vec<Playlist>,
 }
 
 /// Everything saved, newest first.
@@ -185,28 +173,6 @@ impl Library {
                 return Ok(found);
             }
         }
-    }
-
-    /// The personal rows of the home page. One that fails is left out.
-    pub async fn shelves(&self) -> Vec<Shelf> {
-        let found = futures::future::join_all(SHELVES.map(|section| self.shelf(section))).await;
-        let shelves = found.into_iter().filter_map(|shelf| {
-            shelf.inspect_err(|e| log::warn!("home shelf: {e:#}")).ok()
-        });
-        shelves.filter(|shelf| !shelf.playlists.is_empty()).collect()
-    }
-
-    async fn shelf(&self, section: &str) -> Result<Shelf> {
-        let variables = json!({
-            "uri": section,
-            "country": self.session.country(),
-            "timeZone": time_zone(),
-            "sp_t": "",
-            "sectionItemsLimit": SHELF_LIMIT,
-            "sectionItemsOffset": 0,
-        });
-        let reply = self.stored_query("homeSection", SHELF_QUERY, variables).await?;
-        shelf_in(&reply).context("unexpected answer")
     }
 
     /// Runs a query Spotify keeps on its side, named by its hash.
@@ -385,13 +351,6 @@ impl Library {
         Ok(split_saved(self.collection_set("collection").await?))
     }
 
-    pub async fn followed_artists(&self) -> Result<Vec<Artist>> {
-        let entries = self.collection_set("artist").await?;
-        let uris: Vec<_> = newest_first(entries).collect();
-        let mut found = self.entities::<proto::Artist>(ExtensionKind::ARTIST_V4, &uris).await?;
-        Ok(uris.iter().filter_map(|u| found.remove(u)).map(|a| artist(&a)).collect())
-    }
-
     async fn collection_set(&self, set: &str) -> Result<Vec<collection::Entry>> {
         let mut entries = Vec::new();
         let mut token = String::new();
@@ -562,29 +521,19 @@ impl Library {
     pub async fn artist(&self, uri: &str) -> Result<ArtistPage> {
         let found =
             self.entities::<proto::Artist>(ExtensionKind::ARTIST_V4, &[uri.to_owned()]).await?;
-        let artist = found.get(uri).ok_or_else(|| anyhow!("This artist is not available"))?;
-        let popular = top_tracks(artist, &self.session.country());
+        let details = found.get(uri).ok_or_else(|| anyhow!("This artist is not available"))?;
+        let popular = top_tracks(details, &self.session.country());
         // The first album in a group is the current release, the rest are older pressings.
-        let albums: Vec<_> = artist
+        let albums: Vec<_> = details
             .album_group
             .iter()
-            .chain(&artist.single_group)
+            .chain(&details.single_group)
             .filter_map(|g| make_uri("album", g.album.first()?.gid()))
             .take(PAGE)
             .collect();
         let (popular, albums) = futures::try_join!(self.tracks(&popular), self.albums(&albums))?;
-        Ok(ArtistPage { popular, albums })
+        Ok(ArtistPage { artist: artist(details), popular, albums })
     }
-
-}
-
-fn shelf_in(reply: &Value) -> Option<Shelf> {
-    let section = &reply["data"]["homeSections"]["sections"][0];
-    let items = section["sectionItems"]["items"].as_array()?;
-    Some(Shelf {
-        title: section["data"]["title"]["text"].as_str().unwrap_or("Made for you").to_owned(),
-        playlists: items.iter().filter_map(|item| playlist_card(&item["content"]["data"])).collect(),
-    })
 }
 
 fn public_playlist(data: &Value) -> Option<Playlist> {
@@ -614,7 +563,7 @@ pub fn playlist_card(data: &Value) -> Option<Playlist> {
 }
 
 /// Decides which mixes fit the time of day.
-fn time_zone() -> String {
+pub fn time_zone() -> String {
     let zone = std::fs::read_link("/etc/localtime").ok();
     zone.and_then(|path| Some(path.to_str()?.split_once("zoneinfo/")?.1.to_owned()))
         .unwrap_or_else(|| "UTC".into())
@@ -809,31 +758,6 @@ mod tests {
         };
         let bytes = prost::Message::encode_to_vec(&request);
         assert_eq!(bytes, [10, 1, b'u', 18, 1, b's', 26, 7, 10, 1, b'x', 16, 1, 24, 1]);
-    }
-
-    #[test]
-    fn a_shelf_keeps_its_order_and_skips_other_cards() {
-        let card = |uri: &str, name: &str| {
-            serde_json::json!({ "content": { "data": {
-                "uri": uri, "name": name,
-                "images": { "items": [{ "sources": [{ "url": "https://cover" }] }] },
-                "ownerV2": { "data": { "name": "Someone" } },
-            } } })
-        };
-        let reply = serde_json::json!({ "data": { "homeSections": { "sections": [{
-            "data": { "title": { "text": "Row" } },
-            "sectionItems": { "items": [
-                card("spotify:playlist:b", "B"),
-                card("spotify:album:x", "Not a playlist"),
-                serde_json::json!({ "content": null }),
-                card("spotify:playlist:a", "A"),
-            ] },
-        }] } } });
-        let shelf = shelf_in(&reply).unwrap();
-        assert_eq!(shelf.title, "Row");
-        assert_eq!(shelf.playlists.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["B", "A"]);
-        assert_eq!(shelf.playlists[0].cover.as_deref(), Some("https://cover"));
-        assert_eq!(shelf_in(&serde_json::json!({ "errors": [] })), None);
     }
 
     #[test]

@@ -17,7 +17,8 @@ use crate::{
     last::Last,
     search::{Filter, Found, Kind, Profile, Show},
     equalizer::{self, Equalizer},
-    library::{Album, Artist, ArtistPage, Library, PAGE, Playlist, Saved, Shelf, Track, pick_image},
+    home::{Card, Entry, Facet, Home},
+    library::{Album, Artist, ArtistPage, Library, PAGE, Playlist, Saved, Track, pick_image},
     player::{self, Device, Engine, Streams},
     remote::{self, Remote},
     soloist::{self, Heard, Quality, Soloist},
@@ -30,6 +31,8 @@ const RETRY_PAUSES: [u64; 2] = [5, 20];
 const SOLOIST_TIMEOUT: Duration = Duration::from_secs(20);
 /// It normally takes one second.
 const SOLOIST_LISTED: Duration = Duration::from_secs(4);
+/// Spotify needs a moment until a change shows up in the library.
+const LIBRARY_LAG: Duration = Duration::from_secs(2);
 const RENEW_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 const SOLOIST_RETRY: Duration = Duration::from_millis(400);
 
@@ -38,10 +41,10 @@ pub const DJ: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 /// What the content area shows.
 #[derive(Clone, Debug)]
 pub enum Source {
-    Home,
+    Home(Facet),
+    /// One row of the home page, in full.
+    Section { uri: String, title: String },
     Liked,
-    Albums,
-    Artists,
     Playlist(Playlist),
     Album(Album),
     Artist(Artist),
@@ -54,10 +57,9 @@ pub enum Source {
 impl Source {
     pub fn key(&self) -> String {
         match self {
-            Self::Home => "home".into(),
+            Self::Home(facet) => format!("home:{facet:?}"),
+            Self::Section { uri, .. } => uri.clone(),
             Self::Liked => "liked".into(),
-            Self::Albums => "albums".into(),
-            Self::Artists => "artists".into(),
             Self::Playlist(p) => p.uri.clone(),
             Self::Album(a) => a.uri.clone(),
             Self::Artist(a) => a.uri.clone(),
@@ -70,10 +72,9 @@ impl Source {
 
     pub fn title(&self) -> String {
         match self {
-            Self::Home => "Home".into(),
+            Self::Home(_) => "Home".into(),
+            Self::Section { title, .. } => title.clone(),
             Self::Liked => "Liked songs".into(),
-            Self::Albums => "Albums".into(),
-            Self::Artists => "Artists".into(),
             Self::Playlist(p) => p.name.clone(),
             Self::Album(a) => a.name.clone(),
             Self::Artist(a) => a.name.clone(),
@@ -138,9 +139,8 @@ pub enum Command {
 pub enum Content {
     /// `uris` is the whole list, `tracks` the part already looked up.
     Tracks { context: Option<String>, uris: Vec<String>, tracks: Vec<Track> },
-    Home { shelves: Vec<Shelf>, albums: Vec<Album> },
-    Albums(Vec<Album>),
-    Artists(Vec<Artist>),
+    Home(Home),
+    Cards(Vec<Card>),
     Artist(ArtistPage),
     Search(Found),
     Playlists(Vec<Playlist>),
@@ -165,6 +165,8 @@ pub enum Event {
     Ready { playlists: Vec<Playlist>, saved: Saved, liked: String },
     /// The same playlists again, with names and covers filled in.
     Playlists(Vec<Playlist>),
+    /// Everything in the library, in the order of the sidebar.
+    Library(Vec<Entry>),
     ConnectFailed(String),
     SignedOut,
     Content { key: String, content: Content },
@@ -519,6 +521,7 @@ impl Backend {
         });
         let (playlists, saved) = futures::try_join!(library.playlists(), library.saved())?;
         self.emit(Event::Ready { playlists: playlists.clone(), saved, liked: library.liked_uri() });
+        self.shelve(&library, Duration::ZERO);
         if !ready {
             let backend = self.clone();
             tokio::spawn(async move { backend.set_up_soloist(None).await });
@@ -708,16 +711,15 @@ impl Backend {
     async fn open(&self, source: Source) -> Result<Content> {
         let library = self.library().await?;
         let (context, uris) = match source {
-            Source::Home => {
-                let albums = async { library.albums(&library.saved().await?.albums).await };
-                let (shelves, albums) = futures::join!(library.shelves(), albums);
-                return Ok(Content::Home { shelves, albums: albums? });
+            Source::Home(facet) => {
+                // Without an answer the page still has the own playlists to show.
+                let home = library.home(facet).await;
+                return Ok(Content::Home(home.unwrap_or_else(|e| {
+                    log::warn!("home: {e:#}");
+                    Home::default()
+                })));
             }
-            Source::Albums => {
-                let saved = library.saved().await?.albums;
-                return Ok(Content::Albums(library.albums(&saved).await?));
-            }
-            Source::Artists => return Ok(Content::Artists(library.followed_artists().await?)),
+            Source::Section { uri, .. } => return Ok(Content::Cards(library.section(&uri).await?)),
             Source::Artist(a) => return Ok(Content::Artist(library.artist(&a.uri).await?)),
             Source::Search { text, filter } => return Ok(Content::Search(library.find(&text, filter).await?)),
             Source::Profile(p) => return Ok(Content::Playlists(library.profile_playlists(&p.uri).await?)),
@@ -735,7 +737,20 @@ impl Backend {
     async fn refresh_playlists(&self, library: &Library) -> Result<()> {
         let playlists = library.playlists().await?;
         self.emit(Event::Playlists(library.complete_playlists(playlists).await));
+        self.shelve(library, LIBRARY_LAG);
         Ok(())
+    }
+
+    /// Looks the library up again, in the background.
+    fn shelve(&self, library: &Library, after: Duration) {
+        let (library, events) = (library.clone(), self.events.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            match library.shelved().await {
+                Ok(entries) => drop(events.unbounded_send(Event::Library(entries))),
+                Err(e) => log::warn!("library: {e:#}"),
+            }
+        });
     }
 
     async fn edit(&self, command: Command) -> Result<Event> {
@@ -743,6 +758,9 @@ impl Backend {
         Ok(match command {
             Command::SetSaved { uri, saved } => {
                 library.set_saved(&uri, saved).await?;
+                if !uri.starts_with("spotify:track:") {
+                    self.shelve(&library, LIBRARY_LAG);
+                }
                 Event::Saved { uri, saved }
             }
             Command::AddToPlaylist { playlist, uri } => {
@@ -766,6 +784,7 @@ impl Backend {
                     playlists.insert(0, Playlist { uri, name, owner, cover: None, editable: true });
                 }
                 self.emit(Event::Playlists(library.complete_playlists(playlists).await));
+                self.shelve(&library, LIBRARY_LAG);
                 Event::Notice(format!("Created {name}"))
             }
             Command::RenamePlaylist { playlist, name } => {
@@ -1012,6 +1031,10 @@ impl Backend {
                 log::warn!("where it plays from: {e:#}");
                 None
             });
+            // What was played last moves up in the library.
+            if !shown.context.is_empty() {
+                self.shelve(library, LIBRARY_LAG);
+            }
             shown.context = context.to_owned();
         }
         // Known already, so this asks nobody.

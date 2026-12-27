@@ -5,7 +5,7 @@ use gpui::{
 };
 
 use super::{
-    Body, GAP, Shell, Source, Target, album_tile, centered, cover, grid, pill, right_click, scroller, section,
+    Body, GAP, Shell, Source, Target, album_tile, centered, chip, cover, home::show_all, grid, pill, right_click, scroller, section,
     tile,
 };
 use crate::{
@@ -28,21 +28,7 @@ impl Shell {
         div().flex_none().flex().flex_wrap().gap_2().children(order.enumerate().map(|(ix, filter)| {
             let active = filter == *chosen;
             let source = Source::Search { text: text.clone(), filter };
-            div()
-                .id(("filter", ix))
-                .px_3()
-                .py_1p5()
-                .rounded(px(10.))
-                .text_sm()
-                .cursor_pointer()
-                .map(|d| {
-                    if active {
-                        d.bg(theme::accent().opacity(0.9)).text_color(theme::sheet(1.0))
-                    } else {
-                        d.bg(theme::veil(0.09)).hover(|s| s.bg(theme::veil(0.15)))
-                    }
-                })
-                .child(filter.label())
+            chip(("filter", ix), filter.label(), active)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.show(source.clone(), cx)))
         }))
     }
@@ -136,15 +122,7 @@ impl Shell {
                 .items_center()
                 .justify_between()
                 .child(section(filter.label()).text_lg().text_color(theme::text()).font_weight(FontWeight::SEMIBOLD))
-                .child(
-                    div()
-                        .id(("show-all", filter as usize))
-                        .px_2()
-                        .text_sm()
-                        .text_color(theme::muted())
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(theme::text()))
-                        .child("Show all")
+                .child(show_all(filter as usize)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             if let Source::Search { text, .. } = &this.source {
                                 this.show(Source::Search { text: text.clone(), filter }, cx);
@@ -173,12 +151,12 @@ impl Shell {
         page.into_any_element()
     }
 
-    fn height_out_of_view(&self, block: usize) -> Option<Pixels> {
+    pub(super) fn height_out_of_view(&self, block: usize) -> Option<Pixels> {
         if block >= self.measured.get() {
             return None;
         }
         let handle = self.page_motion.handle();
-        // The overview comes first.
+        // The first block is always drawn.
         let (own, view) = (handle.bounds_for_item(block + 1)?, handle.bounds());
         let top = own.top() + handle.offset().y - view.top();
         let screen = view.size.height;

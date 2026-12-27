@@ -34,13 +34,22 @@ pub fn missing() -> Option<Missing> {
     if !soloist::is_installed() {
         return Some(Missing::Program);
     }
-    let data = soloist::data_dir();
-    if !data.join("credentials/api_key").exists() {
+    if !has_key() {
         return Some(Missing::Key);
     }
     // Soloist keeps a folder per account it was signed in with.
-    let paired = std::fs::read_dir(data.join("settings/Users")).is_ok_and(|mut users| users.next().is_some());
+    let paired = std::fs::read_dir(soloist::data_dir().join("settings/Users")).is_ok_and(|mut users| users.next().is_some());
     (!paired).then_some(Missing::Pairing)
+}
+
+pub fn has_key() -> bool {
+    soloist::data_dir().join("credentials/api_key").exists()
+}
+
+/// Certain enough to use a copied key without asking.
+pub fn is_key(text: &str) -> bool {
+    let secret = text.strip_prefix("spak_").unwrap_or_default();
+    secret.len() >= 16 && secret.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
 fn archive() -> Result<&'static str> {
@@ -225,6 +234,14 @@ mod tests {
         assert_eq!(days_left(build, build), 90);
         assert_eq!(days_left(build, build + 61 * DAY), 29);
         assert_eq!(days_left(build, build + 200 * DAY), 0);
+    }
+
+    #[test]
+    fn only_a_real_key_is_used_without_asking() {
+        assert!(is_key("spak_0123456789abcdefABCDEF0123456789"));
+        for text in ["", "spak_", "spak_short", "my-Passw0rd-is-long-enough", "about spak_0123456789abcdef0123456789", "spak_0123456789 abcdef0123456789"] {
+            assert!(!is_key(text), "{text}");
+        }
     }
 
     #[test]

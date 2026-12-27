@@ -7,6 +7,7 @@ mod child;
 mod config;
 mod equalizer;
 mod glass;
+mod home;
 mod input;
 mod last;
 mod library;
@@ -97,6 +98,7 @@ fn show_window(cx: &mut App) {
             ..Default::default()
         }),
         app_id: Some("vitrine".into()),
+        icon: window_icon(),
         ..Default::default()
     };
     let ui = cx.global_mut::<Ui>();
@@ -122,6 +124,15 @@ fn show_window(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Only X11 asks for a picture, everything else goes by the desktop entry.
+fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let picture = image::load_from_memory(include_bytes!("../assets/icons/64.png")).ok()?;
+    Some(Arc::new(picture.into_rgba8()))
 }
 
 fn main() -> Result<()> {

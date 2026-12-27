@@ -11,6 +11,8 @@ pub struct Config {
     /// 0.0 is clear glass, 1.0 is solid.
     pub opacity: f32,
     pub volume: u16,
+    /// Where the sound comes back to after muting.
+    pub unmuted_volume: u16,
     pub quality: Quality,
     pub levelling: bool,
     pub equalizer: equalizer::Settings,
@@ -25,6 +27,7 @@ impl Default for Config {
         Self {
             opacity: 0.45,
             volume: u16::MAX / 2,
+            unmuted_volume: u16::MAX / 4,
             quality: Quality::default(),
             levelling: true,
             equalizer: equalizer::Settings::default(),

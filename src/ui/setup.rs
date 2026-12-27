@@ -1,15 +1,20 @@
+use std::time::Duration;
+
 use gpui::{ClickEvent, Context, Div, FontWeight, MouseButton, div, prelude::*, px};
 
 use super::{Shell, glyph, pill};
 use crate::{
     backend::{Command, SetupStep},
-    setup::KEY_PAGE,
+    setup::{KEY_PAGE, is_key},
     theme,
 };
 
+/// Wayland hands the clipboard over just after the focus.
+const CLIPBOARD_LAG: Duration = Duration::from_millis(150);
+
 const STEPS: [(&str, &str); 3] = [
     ("Get the player", "Vitrine downloads Soloist, Spotify's own player, from Spotify."),
-    ("Add your key", "Spotify gives every Premium account its own key for free."),
+    ("Add your key", "Get your free key from Spotify, press Generate and Copy there, then come back. Vitrine picks it up."),
     ("Connect it", "Vitrine signs the player in with your account."),
 ];
 
@@ -23,6 +28,7 @@ impl Shell {
             SetupStep::Failed { step, message } => (*step, Some(message.clone())),
         };
         let busy = problem.is_none() && at != 1;
+        let ask_key = at >= 1 && !busy;
         let rows = STEPS.iter().enumerate().map(|(ix, (title, hint))| {
             let badge = div()
                 .size(px(30.))
@@ -48,7 +54,6 @@ impl Shell {
                 .child(div().text_sm().text_color(theme::faint()).child(if ix == at && busy { "One moment" } else { hint }));
             div().flex().items_center().gap_3().child(badge).child(words)
         });
-        let ask_key = at >= 1 && !busy;
         div().flex_1().flex().items_center().justify_center().child(
             div()
                 .w(px(460.))
@@ -106,6 +111,31 @@ impl Shell {
                         }),
                 ),
         )
+    }
+
+    /// Goes on by itself once a key was copied from Spotify's page.
+    pub(super) fn look_for_key(&self, cx: &mut Context<Self>) {
+        if !matches!(self.setup, Some(SetupStep::NeedsKey)) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CLIPBOARD_LAG).await;
+            let _ = this.update(cx, |this, cx| this.take_copied_key(cx));
+        })
+        .detach();
+    }
+
+    fn take_copied_key(&mut self, cx: &mut Context<Self>) {
+        // It may have gone on in the meantime.
+        if !matches!(self.setup, Some(SetupStep::NeedsKey)) {
+            return;
+        }
+        let copied = cx.read_from_clipboard().and_then(|copied| copied.text()).unwrap_or_default();
+        if is_key(copied.trim()) {
+            self.key_entered(copied.trim(), cx);
+            self.setup = Some(SetupStep::Pairing);
+            cx.notify();
+        }
     }
 
     pub(super) fn key_entered(&mut self, key: &str, cx: &mut Context<Self>) {

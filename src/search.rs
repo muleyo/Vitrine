@@ -383,11 +383,11 @@ fn images(sources: &Value) -> Vec<Image> {
         .collect()
 }
 
-fn largest(sources: &Value) -> Option<String> {
+pub fn largest(sources: &Value) -> Option<String> {
     images(sources).into_iter().max_by_key(|i| i.width).map(|i| i.url)
 }
 
-fn artist(data: &Value) -> Option<Artist> {
+pub fn artist(data: &Value) -> Option<Artist> {
     Some(Artist {
         uri: uri_of(data)?,
         name: text(&data["profile"]["name"])?,
@@ -395,18 +395,21 @@ fn artist(data: &Value) -> Option<Artist> {
     })
 }
 
-fn album(data: &Value) -> Option<Album> {
+pub fn album(data: &Value) -> Option<Album> {
     let artists = data["artists"]["items"].as_array().into_iter().flatten();
     Some(Album {
         uri: uri_of(data)?,
         name: text(&data["name"])?,
         artists: artists.filter_map(artist).collect(),
         images: images(&data["coverArt"]["sources"]),
-        year: data["date"]["year"].as_i64().map(|y| y as i32),
+        year: data["date"]["year"].as_i64().map(|y| y as i32).or_else(|| {
+            // The library names the whole day.
+            data["date"]["isoString"].as_str()?.get(..4)?.parse().ok()
+        }),
     })
 }
 
-fn show(data: &Value, audiobook: bool) -> Option<Show> {
+pub fn show(data: &Value, audiobook: bool) -> Option<Show> {
     let by = if audiobook { &data["authorsV2"][0]["name"] } else { &data["publisher"]["name"] };
     Some(Show {
         uri: uri_of(data)?,

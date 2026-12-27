@@ -5,32 +5,46 @@ use std::{
 };
 
 use gpui::{
-    App, DispatchPhase, EntityId, HitboxBehavior, IntoElement, ScrollEvent, ScrollHandle, Styled,
-    Window, canvas, point, px,
+    Along, App, Axis, DispatchPhase, EntityId, HitboxBehavior, IntoElement, Pixels, ScrollEvent, ScrollHandle,
+    Styled, Window, canvas, point, px,
 };
 
-/// How far one wheel notch goes, in lines.
-const LINES: f32 = 2.2;
-/// Time in which most of the remaining way is covered.
-const EASE: f32 = 0.075;
+/// A wheel notch is three lines on most desktops, so one goes 100 pixels, as in a browser.
+const LINE: Pixels = px(100. / 3.);
+/// How firmly the page is pulled to its target, about a fifth of a second for one notch.
+const PULL: f32 = 22.;
 const ARRIVED: f32 = 0.5;
+/// Slow enough to stop, in pixels per second.
+const RESTING: f32 = 20.;
 
 #[derive(Default)]
 struct Motion {
     target: f32,
+    speed: f32,
     last: Option<Instant>,
 }
 
 /// Lets the mouse wheel glide a scroll area to its target.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Smooth {
+    axis: Axis,
     handle: ScrollHandle,
     motion: Rc<RefCell<Motion>>,
 }
 
+impl Default for Smooth {
+    fn default() -> Self {
+        Self::new(ScrollHandle::default())
+    }
+}
+
 impl Smooth {
     pub fn new(handle: ScrollHandle) -> Self {
-        Self { handle, motion: Rc::default() }
+        Self { axis: Axis::Vertical, handle, motion: Rc::default() }
+    }
+
+    pub fn sideways() -> Self {
+        Self { axis: Axis::Horizontal, ..Self::default() }
     }
 
     pub fn handle(&self) -> &ScrollHandle {
@@ -57,8 +71,15 @@ impl Smooth {
                     {
                         return;
                     }
+                    let delta = event.delta.pixel_delta(LINE);
+                    // With shift the wheel turns sideways.
+                    let turned = event.modifiers.shift && delta.x == px(0.);
+                    let delta = if turned { point(delta.y, px(0.)) } else { delta };
+                    let notch = f32::from(delta.along(smooth.axis));
+                    if notch == 0. {
+                        return;
+                    }
                     cx.stop_propagation();
-                    let notch = f32::from(event.delta.pixel_delta(window.line_height()).y) * LINES;
                     smooth.push(notch, view, window, cx);
                 });
             },
@@ -67,12 +88,16 @@ impl Smooth {
         .inset_0()
     }
 
-    fn push(&self, by: f32, view: EntityId, window: &mut Window, cx: &mut App) {
-        let now = f32::from(self.handle.offset().y);
-        let end = -f32::from(self.handle.max_offset().y);
+    pub fn push(&self, by: f32, view: EntityId, window: &mut Window, cx: &mut App) {
+        let now = f32::from(self.handle.offset().along(self.axis));
+        let end = -f32::from(self.handle.max_offset().along(self.axis));
         let resting = {
             let mut motion = self.motion.borrow_mut();
             let resting = motion.last.is_none();
+            // Turning around reacts at once, going on keeps the speed.
+            if resting || motion.speed * by < 0. {
+                motion.speed = 0.;
+            }
             motion.target = aim(if resting { now } else { motion.target }, now, by, end);
             if resting {
                 motion.last = Some(Instant::now());
@@ -92,10 +117,12 @@ impl Smooth {
             motion.last = None;
             return;
         };
-        let y = glide(f32::from(offset.y), motion.target, last.elapsed());
-        self.handle.set_offset(point(offset.x, px(y)));
+        let now = f32::from(offset.along(self.axis));
+        let (place, speed) = glide(now, motion.speed, motion.target, last.elapsed());
+        self.handle.set_offset(offset.apply_along(self.axis, |_| px(place)));
+        motion.speed = speed;
         cx.notify(view);
-        if y == motion.target {
+        if place == motion.target {
             motion.last = None;
             return;
         }
@@ -111,10 +138,16 @@ fn aim(target: f32, now: f32, by: f32, end: f32) -> f32 {
     (from + by).clamp(end.min(0.), 0.)
 }
 
-/// The same path at any frame rate.
-fn glide(now: f32, target: f32, elapsed: Duration) -> f32 {
-    let next = target + (now - target) * (-elapsed.as_secs_f32() / EASE).exp();
-    if (next - target).abs() < ARRIVED { target } else { next }
+/// A spring that starts softly, never overshoots and takes the same path at any frame rate.
+fn glide(now: f32, speed: f32, target: f32, elapsed: Duration) -> (f32, f32) {
+    let time = elapsed.as_secs_f32();
+    let away = now - target;
+    let push = speed + PULL * away;
+    let fading = (-PULL * time).exp();
+    let left = (away + push * time) * fading;
+    let speed = (speed - PULL * push * time) * fading;
+    let passed = left * away < 0.;
+    if passed || (left.abs() < ARRIVED && speed.abs() < RESTING) { (target, 0.) } else { (target + left, speed) }
 }
 
 #[cfg(test)]
@@ -135,12 +168,25 @@ mod tests {
         assert_eq!(aim(-500., -100., 50., -1000.), -50.);
     }
 
+    fn run(hz: u32, time: Duration) -> Vec<f32> {
+        let (mut y, mut speed) = (0., 0.);
+        let frames = (time.as_secs_f32() * hz as f32).round() as u32;
+        (0..frames).map(|_| { (y, speed) = glide(y, speed, -100., Duration::from_secs(1) / hz); y }).collect()
+    }
+
     #[test]
     fn the_glide_is_the_same_at_60_and_240_hz() {
-        let run = |hz: u32, frames: u32| {
-            (0..frames).fold(0., |y, _| glide(y, -300., Duration::from_secs(1) / hz))
-        };
-        assert!((run(60, 6) - run(240, 24)).abs() < 0.5);
-        assert_eq!(run(60, 60), -300.);
+        let at = |hz| *run(hz, Duration::from_millis(100)).last().unwrap();
+        assert!((at(60) - at(240)).abs() < 0.5, "{} {}", at(60), at(240));
+        assert_eq!(run(60, Duration::from_secs(1)).last(), Some(&-100.));
+    }
+
+    #[test]
+    fn a_notch_starts_softly_and_never_goes_too_far() {
+        let path = run(240, Duration::from_secs(1));
+        let steps: Vec<_> = path.windows(2).map(|w| w[0] - w[1]).collect();
+        let fastest = steps.iter().copied().fold(0., f32::max);
+        assert!(steps[0] < fastest * 0.6 && steps.iter().all(|step| *step >= 0.));
+        assert!(path.iter().all(|y| *y >= -100.));
     }
 }

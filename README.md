@@ -48,10 +48,10 @@ You need **Spotify Premium**.
 <img src="docs/setup.webp" width="380" align="right" alt="The setup screen">
 
 1. Sign in with your Spotify account in the browser.
-2. Vitrine downloads [Soloist](https://developer.spotify.com/documentation/soloist), Spotify's own player for the sound.
-3. Get your free key from Spotify with **Get my key** and paste it in.
+2. The same tab goes on to Spotify's page for your free key. Press **Generate API Key**, then **Copy**.
+3. Go back to Vitrine. It picks the key up and does the rest.
 
-Vitrine takes care of the rest. It connects Soloist to your account and renews it before Spotify's 90 day limit runs out.
+The key is for [Soloist](https://developer.spotify.com/documentation/soloist), Spotify's own player for the sound. Vitrine downloads it, connects it to your account and renews it before Spotify's 90 day limit runs out.
 
 Keep the key to yourself, it belongs to your account.
 
