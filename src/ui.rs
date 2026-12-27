@@ -18,10 +18,10 @@ use std::{
 
 use futures::StreamExt;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, Context, Corners, CursorStyle, Decorations, Div, ElementId,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, Context, Corners, CursorStyle, Decorations, Div, Edges, ElementId,
     Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, MouseButton, MouseDownEvent,
     NavigationDirection, NoAction, ObjectFit, Pixels, Point, ResizeEdge, SharedString, Size,
-    Stateful, Svg, UniformListScrollHandle, Window, WindowControlArea, actions, canvas, div, ease_out_quint, img, prelude::*, px, relative,
+    Stateful, Svg, Tiling, UniformListScrollHandle, Window, WindowControlArea, actions, canvas, div, ease_out_quint, img, prelude::*, px, relative,
     svg, uniform_list,
 };
 use fading::{Fade, Fading};
@@ -1743,16 +1743,21 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Some X11 desktops insist on their own title bar.
-        let (floats, framed) = match window.window_decorations() {
-            Decorations::Client { tiling } => (!tiling.is_tiled() && !window.is_maximized(), false),
-            Decorations::Server => (false, cfg!(target_os = "linux")),
+        let (tiling, framed) = match window.window_decorations() {
+            Decorations::Client { .. } if window.is_maximized() => (Tiling::tiled(), false),
+            Decorations::Client { tiling } => (tiling, false),
+            Decorations::Server => (Tiling::tiled(), cfg!(target_os = "linux")),
         };
-        let (edge, radius) = if floats { (EDGE, RADIUS) } else { (px(0.), px(0.)) };
+        let margin = margin(tiling);
+        let resizable = margin != Edges::default();
+        let floats = !tiling.is_tiled();
+        let radius = if floats { RADIUS } else { px(0.) };
+        // Never changes with the tiling: gpui drops it on tiled sides, and restores with the last value it got.
+        window.set_client_inset(if framed { px(0.) } else { EDGE });
         // gpui hands these to the compositor as the blur region.
-        window.set_client_inset(edge);
         window.set_client_corner_radii(Corners::all(radius));
         // Sidebar, three gaps around the panels and the padding inside the page.
-        let page = window.viewport_size().width - edge * 2. - SIDEBAR - GAP * 3. - px(34.);
+        let page = window.viewport_size().width - margin.left - margin.right - SIDEBAR - GAP * 3. - px(34.);
         self.columns = columns(page);
         let width = tile_width(page);
         if width != self.tile_width {
@@ -1781,7 +1786,7 @@ impl Render for Shell {
                     // Leaves the search field, so space controls playback again.
                     window.focus(&this.focus, cx);
                     // Only the resize margin must not get it, Windows needs it to move the window.
-                    if floats {
+                    if resizable {
                         cx.stop_propagation();
                     }
                 }),
@@ -1800,8 +1805,8 @@ impl Render for Shell {
             .children(self.panel.drawn().map(|(panel, fade)| self.side_panel(*panel, fade, cx)))
             .children(self.adding.drawn().map(|(track, fade)| self.playlist_picker(track, fade, cx)))
             .children(self.menu.drawn().map(|((at, target), fade)| {
-                let size = window.viewport_size() - gpui::size(edge * 2., edge * 2.);
-                self.context_menu(*at - gpui::point(edge, edge), target, fade, size, cx)
+                let size = window.viewport_size() - gpui::size(margin.left + margin.right, margin.top + margin.bottom);
+                self.context_menu(*at - gpui::point(margin.left, margin.top), target, fade, size, cx)
             }))
             .children(self.dialog.drawn().map(|(dialog, fade)| self.dialog_sheet(dialog, fade, cx)))
             .children(self.notice.drawn().map(|((message, _), fade)| {
@@ -1831,7 +1836,10 @@ impl Render for Shell {
             .key_context("Shell")
             .track_focus(&self.focus)
             .size_full()
-            .p(edge)
+            .pt(margin.top)
+            .pr(margin.right)
+            .pb(margin.bottom)
+            .pl(margin.left)
             .font_family(self.font.clone())
             .text_size(px(14.))
             .text_color(theme::text())
@@ -1857,11 +1865,11 @@ impl Render for Shell {
                 window.focus(&field, cx);
             }))
             .on_action(|_: &Quit, _, cx| cx.quit())
-            .when(floats, |d| {
-                d.child(resize_cursor())
+            .when(resizable, |d| {
+                d.child(resize_cursor(margin))
                     .on_mouse_move(|_, window, _| window.refresh())
-                    .on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, _| {
-                        if let Some(edge) = resize_edge(event.position, window.viewport_size()) {
+                    .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, _| {
+                        if let Some(edge) = resize_edge(event.position, window.viewport_size(), margin) {
                             window.start_window_resize(edge);
                         }
                     })
@@ -1917,16 +1925,22 @@ fn columns(page: Pixels) -> usize {
     ((page + GAP) / (SMALLEST_TILE + GAP)).max(1.) as usize
 }
 
-fn resize_edge(at: Point<Pixels>, size: Size<Pixels>) -> Option<ResizeEdge> {
-    // Corners reach further in, 8 px squares are hard to hit.
-    let corner = EDGE * 2.5;
-    let (left, right) = (at.x < EDGE, at.x > size.width - EDGE);
-    let (top, bottom) = (at.y < EDGE, at.y > size.height - EDGE);
+/// Clear space for the resize handles, only on sides that don't touch a screen edge.
+fn margin(tiling: Tiling) -> Edges<Pixels> {
+    let side = |tiled: bool| if tiled { px(0.) } else { EDGE };
+    Edges { top: side(tiling.top), right: side(tiling.right), bottom: side(tiling.bottom), left: side(tiling.left) }
+}
+
+fn resize_edge(at: Point<Pixels>, size: Size<Pixels>, margin: Edges<Pixels>) -> Option<ResizeEdge> {
+    let (left, right) = (at.x < margin.left, at.x > size.width - margin.right);
+    let (top, bottom) = (at.y < margin.top, at.y > size.height - margin.bottom);
     if !(left || right || top || bottom) {
         return None;
     }
-    let (near_left, near_right) = (at.x < corner, at.x > size.width - corner);
-    let (near_top, near_bottom) = (at.y < corner, at.y > size.height - corner);
+    // Corners reach further in, 8 px squares are hard to hit.
+    let corner = margin.map(|side| *side * 2.5);
+    let (near_left, near_right) = (at.x < corner.left, at.x > size.width - corner.right);
+    let (near_top, near_bottom) = (at.y < corner.top, at.y > size.height - corner.bottom);
     Some(match () {
         _ if near_top && near_left => ResizeEdge::TopLeft,
         _ if near_top && near_right => ResizeEdge::TopRight,
@@ -1939,11 +1953,11 @@ fn resize_edge(at: Point<Pixels>, size: Size<Pixels>) -> Option<ResizeEdge> {
     })
 }
 
-fn resize_cursor() -> impl IntoElement {
+fn resize_cursor(margin: Edges<Pixels>) -> impl IntoElement {
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
-        |_, hitbox, window, _| {
-            let Some(edge) = resize_edge(window.mouse_position(), window.viewport_size()) else { return };
+        move |_, hitbox, window, _| {
+            let Some(edge) = resize_edge(window.mouse_position(), window.viewport_size(), margin) else { return };
             let style = match edge {
                 ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
                 ResizeEdge::Left | ResizeEdge::Right => CursorStyle::ResizeLeftRight,
@@ -2248,10 +2262,21 @@ mod tests {
 
     #[test]
     fn resize_only_starts_in_the_margin() {
-        let window = size(px(800.), px(600.));
-        assert!(resize_edge(point(px(400.), px(300.)), window).is_none());
-        assert!(matches!(resize_edge(point(px(2.), px(300.)), window), Some(ResizeEdge::Left)));
-        assert!(matches!(resize_edge(point(px(2.), px(15.)), window), Some(ResizeEdge::TopLeft)));
-        assert!(matches!(resize_edge(point(px(795.), px(598.)), window), Some(ResizeEdge::BottomRight)));
+        let floating = margin(Tiling::default());
+        let edge = |x: f32, y: f32| resize_edge(point(px(x), px(y)), size(px(800.), px(600.)), floating);
+        assert!(edge(400., 300.).is_none());
+        assert!(matches!(edge(2., 300.), Some(ResizeEdge::Left)));
+        assert!(matches!(edge(2., 15.), Some(ResizeEdge::TopLeft)));
+        assert!(matches!(edge(795., 598.), Some(ResizeEdge::BottomRight)));
+    }
+
+    #[test]
+    fn sides_on_a_screen_edge_do_not_resize() {
+        let half = margin(Tiling { top: true, left: true, bottom: true, right: false });
+        let edge = |x: f32, y: f32| resize_edge(point(px(x), px(y)), size(px(800.), px(600.)), half);
+        assert!(edge(0., 300.).is_none());
+        assert!(edge(400., 0.).is_none());
+        // Not a corner, the top is stuck to the screen.
+        assert!(matches!(edge(796., 2.), Some(ResizeEdge::Right)));
     }
 }
