@@ -4,7 +4,9 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 
 permissions:
@@ -18,19 +20,23 @@ jobs:
   linux:
     # The oldest system on offer, so the result also starts on older distributions.
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Install libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y libpulse-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
             libfontconfig-dev libfreetype-dev libdbus-1-dev desktop-file-utils
-      - name: Test
-        run: cargo test --locked --features portable
       - name: Build
         run: cargo build --release --locked --features portable
+      # Same profile, so the libraries are not compiled a second time.
+      - name: Test
+        run: cargo test --release --locked --features portable
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about
@@ -50,14 +56,17 @@ jobs:
 
   windows:
     runs-on: windows-2022
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test
-        run: cargo test --locked
+        with:
+          cache-on-failure: true
       - name: Build
         run: cargo build --release --locked
+      - name: Test
+        run: cargo test --release --locked
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about
