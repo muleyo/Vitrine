@@ -19,6 +19,8 @@ use librespot_protocol::{
 use protobuf::{EnumOrUnknown, Message as _, MessageField};
 use serde_json::{Value, json};
 
+use crate::{backend::Source, search::Show};
+
 pub const PAGE: usize = 100;
 const LIST_PAGE: usize = 500;
 /// Lookups at the same time, more would only invite a rate limit.
@@ -502,6 +504,51 @@ impl Library {
         let found = self.entities::<proto::Show>(ExtensionKind::SHOW_V4, &[uri.to_owned()]).await?;
         let show = found.get(uri).ok_or_else(|| anyhow!("This show is not available"))?;
         Ok(show.episode.iter().filter_map(|e| make_uri("episode", e.gid())).collect())
+    }
+
+    /// The page a song is played from, `None` for lists that have none.
+    pub async fn origin(&self, uri: &str) -> Result<Option<Source>> {
+        if uri == self.liked_uri() {
+            return Ok(Some(Source::Liked));
+        }
+        let one = [uri.to_owned()];
+        Ok(match uri.split(':').nth(1) {
+            Some("playlist") => {
+                let id = bare_id(uri, "playlist")?;
+                let list = self.list(&format!("/playlist/v2/playlist/{id}?from=0&length=1")).await?;
+                let owner = list.owner_username().to_owned();
+                // Spotify also keeps the liked songs as a playlist nobody can edit.
+                if list.attributes.format() == "liked-songs" && owner == self.session.username() {
+                    return Ok(Some(Source::Liked));
+                }
+                let playlist = Playlist {
+                    uri: uri.to_owned(),
+                    name: list.attributes.name().to_owned(),
+                    editable: owner == self.session.username() || list.attributes.collaborative(),
+                    owner,
+                    cover: playlist_cover(&list.attributes),
+                };
+                self.complete_playlists(vec![playlist]).await.pop().map(Source::Playlist)
+            }
+            Some("album") => self.albums(&one).await?.pop().map(Source::Album),
+            Some("artist") => {
+                let found = self.entities::<proto::Artist>(ExtensionKind::ARTIST_V4, &one).await?;
+                found.get(uri).map(|a| Source::Artist(artist(a)))
+            }
+            Some("show") => {
+                let found = self.entities::<proto::Show>(ExtensionKind::SHOW_V4, &one).await?;
+                found.get(uri).map(|show| {
+                    Source::Show(Show {
+                        uri: uri.to_owned(),
+                        name: show.name().to_owned(),
+                        by: show.publisher().to_owned(),
+                        cover: pick_image(&images(&show.cover_image, &[]), 300).map(str::to_owned),
+                        audiobook: false,
+                    })
+                })
+            }
+            _ => None,
+        })
     }
 
     /// The playlists someone shows on their profile.

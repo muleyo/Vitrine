@@ -68,7 +68,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap_3()
-            .child(slider("opacity", self.config.opacity, true, move |fraction, _, cx| {
+            .child(slider("opacity", self.config.opacity, move |fraction, _, cx| {
                 shell.update(cx, |this, cx| {
                     this.config.opacity = fraction;
                     cx.notify();
@@ -134,7 +134,7 @@ impl Shell {
     fn crossfade_row(&self, crossfade: Crossfade, cx: &mut Context<Self>) -> Div {
         let Crossfade { on, ms } = crossfade;
         let shell = cx.entity();
-        let seconds = slider("crossfade", ms as f32 / Crossfade::LONGEST_MS as f32, true, move |fraction, _, cx| {
+        let seconds = slider("crossfade", ms as f32 / Crossfade::LONGEST_MS as f32, move |fraction, _, cx| {
             // Half second steps, a fade under one second is hard to hear.
             let halves = (fraction * Crossfade::LONGEST_MS as f32 / 500.).round().max(2.) as u32;
             shell.update(cx, |this, cx| this.fade(Crossfade { on: true, ms: halves * 500 }, cx))

@@ -10,4 +10,6 @@ pub enum Update {
     Playing(u32),
     Paused(u32),
     Stopped,
+    #[cfg_attr(windows, allow(dead_code))]
+    Volume(u16),
 }

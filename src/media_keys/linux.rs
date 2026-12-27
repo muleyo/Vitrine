@@ -96,6 +96,10 @@ async fn serve(commands: Commands, mut updates: mpsc::UnboundedReceiver<Update>)
     player.connect_set_position(move |_, _, position| {
         let _ = seek.send(Command::Seek(position.as_millis().max(0) as u32));
     });
+    let ask = commands.clone();
+    player.connect_set_volume(move |_, volume| {
+        let _ = ask.send(Command::AskVolume((volume.clamp(0., 1.) * f64::from(u16::MAX)) as u16));
+    });
 
     tokio::task::spawn_local(player.run());
     let bus = Connection::session().await?;
@@ -147,6 +151,7 @@ async fn serve(commands: Commands, mut updates: mpsc::UnboundedReceiver<Update>)
                 player.set_position(Time::from_millis(ms.into()));
                 player.set_playback_status(PlaybackStatus::Paused).await?;
             }
+            Update::Volume(level) => player.set_volume(f64::from(level) / f64::from(u16::MAX)).await?,
             Update::Stopped => {
                 playing = false;
                 player.set_playback_status(PlaybackStatus::Stopped).await?;

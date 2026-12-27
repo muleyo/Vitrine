@@ -129,8 +129,15 @@ fn settings_request(device: &str, quality: Quality, levelling: bool) -> Value {
     })
 }
 
-/// Talks to Soloist on this computer: volume goes out, the real quality comes back.
-pub async fn link(mut volume: watch::Receiver<u16>, mut report: impl FnMut(String) -> bool) {
+#[derive(Debug, PartialEq)]
+pub enum Heard {
+    Quality(String),
+    /// In percent, also when the desktop's mixer or a phone changed it.
+    Volume(u32),
+}
+
+/// Talks to Soloist on this computer: volume goes out, what really happens comes back.
+pub async fn link(mut volume: watch::Receiver<u16>, mut report: impl FnMut(Heard) -> bool) {
     loop {
         // The port changes with every start, so it is read again each time.
         if let Ok(port) = std::fs::read_to_string(data_dir().join("ws.port"))
@@ -149,8 +156,8 @@ pub async fn link(mut volume: watch::Receiver<u16>, mut report: impl FnMut(Strin
                     message = socket.next() => {
                         let Some(Ok(message)) = message else { break };
                         let Message::Text(text) = message else { continue };
-                        let label = serde_json::from_str(&text).ok().and_then(|v| quality_label(&v));
-                        if let Some(label) = label && !report(label) {
+                        let heard = serde_json::from_str(&text).ok().and_then(|event| heard(&event));
+                        if let Some(heard) = heard && !report(heard) {
                             return;
                         }
                     }
@@ -163,6 +170,13 @@ pub async fn link(mut volume: watch::Receiver<u16>, mut report: impl FnMut(Strin
 
 fn volume_request(level: u32) -> String {
     json!({ "type": "command", "command": "set_volume", "volume": level }).to_string()
+}
+
+fn heard(event: &Value) -> Option<Heard> {
+    if event["type"] == "volume_changed" {
+        return event["volume"].as_u64().map(|percent| Heard::Volume(percent.min(100) as u32));
+    }
+    quality_label(event).map(Heard::Quality)
 }
 
 /// `None` for messages that say nothing about the quality.
@@ -318,6 +332,10 @@ pub fn complaint_in(log: &str) -> Option<String> {
     log.lines().rev().find_map(|line| line.strip_prefix("Error: ")).map(str::to_owned)
 }
 
+pub fn level(percent: u32) -> u16 {
+    (percent * u32::from(u16::MAX) / 100) as u16
+}
+
 fn percent(volume: u16) -> u32 {
     (u32::from(volume) * 100 + u32::from(u16::MAX) / 2) / u32::from(u16::MAX)
 }
@@ -367,6 +385,13 @@ mod tests {
         assert_eq!(quality_label(&state("high", Value::Null)).as_deref(), Some("High"));
         assert_eq!(quality_label(&state("unknown", Value::Null)).as_deref(), Some(""));
         assert_eq!(quality_label(&json!({ "type": "volume_changed", "volume": 3 })), None);
+    }
+
+    #[test]
+    fn hears_when_something_else_changes_the_volume() {
+        let event = json!({ "type": "volume_changed", "volume": 54 });
+        assert_eq!(heard(&event), Some(Heard::Volume(54)));
+        assert!((0..=100).all(|p| percent(level(p)) == p));
     }
 
     #[test]

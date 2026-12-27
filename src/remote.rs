@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 use crate::{backend::Command, player::Device};
 
+const RESTART_AFTER_MS: u32 = 5_000;
+
 /// Drives playback on another Spotify Connect device.
 pub struct Remote<'a> {
     pub session: &'a Session,
@@ -128,6 +130,11 @@ pub fn active_elsewhere(cluster: &Cluster, me: &str) -> Option<String> {
     (!id.is_empty() && id != me && cluster.device.contains_key(id)).then(|| id.clone())
 }
 
+/// Whether going back means the start of this song instead of the one before.
+pub fn restarts(state: &PlayerState) -> bool {
+    position_ms(state) > RESTART_AFTER_MS && !is_blocked(state, &Command::Seek(0))
+}
+
 /// The song as its list names it. Spotify may play an identical copy with another uri.
 pub fn song_uri(state: &PlayerState) -> &str {
     let track = &state.track;
@@ -191,6 +198,17 @@ mod tests {
         assert_eq!(body["context"]["uri"], "spotify:playlist:p");
         assert_eq!(body["options"]["skip_to"]["track_uri"], "spotify:track:t");
         assert_eq!(body["options"]["player_options_override"]["shuffling_context"], true);
+    }
+
+    #[test]
+    fn going_back_restarts_a_song_that_has_played_a_while() {
+        let at = |ms| PlayerState { position_as_of_timestamp: ms, duration: 200_000, ..Default::default() };
+        assert!(!restarts(&at(4_000)));
+        let mut state = at(6_000);
+        assert!(restarts(&state));
+        // Where jumping is not allowed, going back at all is better than nothing.
+        state.restrictions.mut_or_insert_default().disallow_seeking_reasons.push("ad".into());
+        assert!(!restarts(&state));
     }
 
     #[test]

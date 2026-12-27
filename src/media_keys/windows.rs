@@ -77,6 +77,8 @@ fn serve(commands: Commands, mut updates: mpsc::UnboundedReceiver<Update>) -> Re
                 controls.SetPlaybackStatus(MediaPlaybackStatus::Paused)?;
                 show_place(&controls, ms, length)?;
             }
+            // Windows has its own slider for every app.
+            Update::Volume(_) => {}
             Update::Stopped => controls.SetPlaybackStatus(MediaPlaybackStatus::Stopped)?,
         }
     }

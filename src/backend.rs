@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use futures::channel::mpsc as ui_channel;
 use librespot_core::{error::ErrorKind, session::Session};
 use librespot_metadata::audio::UniqueFields;
 use librespot_playback::player::PlayerEvent;
-use librespot_protocol::connect::Cluster;
+use librespot_protocol::{connect::Cluster, player::PlayerState};
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
     library::{Album, Artist, ArtistPage, Library, PAGE, Playlist, Saved, Shelf, Track, pick_image},
     player::{self, Device, Engine, Streams},
     remote::{self, Remote},
-    soloist::{self, Quality, Soloist},
+    soloist::{self, Heard, Quality, Soloist},
 };
 
 const QUEUE_SHOWN: usize = 50;
@@ -117,6 +117,9 @@ pub enum Command {
     Previous,
     Seek(u32),
     Volume(u16),
+    /// From the desktop, the window takes it over and sets it.
+    #[cfg_attr(windows, allow(dead_code))]
+    AskVolume(u16),
     Shuffle(bool),
     Repeat { context: bool, track: bool },
     Enqueue(Track),
@@ -176,8 +179,14 @@ pub enum Event {
     TrackChanged { uri: String, name: String, byline: String, cover: Option<String>, duration_ms: u32 },
     Playing(u32),
     Paused(u32),
+    /// The whole song and the page it is played from, a moment after `TrackChanged`.
+    Origin { track: Track, from: Option<Source> },
+    /// The next position is the real one, however far away.
+    SeekRefused,
     Stopped,
     Volume(u16),
+    /// The desktop's media controls want another volume.
+    AskVolume(u16),
     Crossfade(soloist::Crossfade),
     Shuffle(bool),
     Repeat { context: bool, track: bool },
@@ -191,7 +200,7 @@ pub type Events = ui_channel::UnboundedReceiver<Event>;
 struct Backend {
     library: RwLock<Option<Library>>,
     engine: Mutex<Option<Engine>>,
-    volume: Mutex<u16>,
+    volume: AtomicU16,
     /// Volume for Soloist here, and for a device elsewhere.
     local_volume: watch::Sender<u16>,
     remote_volume: watch::Sender<u16>,
@@ -221,7 +230,7 @@ pub fn spawn(runtime: &tokio::runtime::Handle) -> (Commands, Events) {
     let backend = Arc::new(Backend {
         library: RwLock::new(None),
         engine: Mutex::new(None),
-        volume: Mutex::new(u16::MAX / 2),
+        volume: AtomicU16::new(u16::MAX / 2),
         local_volume: watch::Sender::new(0),
         remote_volume: watch::Sender::new(0),
         cluster: watch::Sender::new(None),
@@ -253,8 +262,16 @@ pub fn spawn(runtime: &tokio::runtime::Handle) -> (Commands, Events) {
         backend.emit(Event::Repeat { context: last.repeat, track: last.repeat_track });
     }
     let watcher = backend.clone();
-    runtime.spawn(soloist::link(backend.local_volume.subscribe(), move |label| {
-        watcher.events.unbounded_send(Event::PlayingQuality(label)).is_ok()
+    runtime.spawn(soloist::link(backend.local_volume.subscribe(), move |heard| {
+        let event = match heard {
+            Heard::Quality(label) => Event::PlayingQuality(label),
+            Heard::Volume(percent) => {
+                let level = soloist::level(percent);
+                watcher.volume.store(level, Ordering::Relaxed);
+                Event::Volume(level)
+            }
+        };
+        watcher.events.unbounded_send(event).is_ok()
     }));
     let renewed = backend.clone();
     runtime.spawn(async move {
@@ -313,6 +330,10 @@ pub fn spawn(runtime: &tokio::runtime::Handle) -> (Commands, Events) {
                 backend.set_volume(level).await;
                 continue;
             }
+            if let Command::AskVolume(level) = command {
+                backend.emit(Event::AskVolume(level));
+                continue;
+            }
             if let Command::Crossfade(crossfade) = command {
                 backend.crossfade_wanted.send_replace(Some(crossfade));
                 continue;
@@ -323,8 +344,12 @@ pub fn spawn(runtime: &tokio::runtime::Handle) -> (Commands, Events) {
             }
             // Playback stays in order, lookups may overlap.
             if command.is_playback() {
+                let seeking = matches!(command, Command::Seek(_));
                 if let Err(e) = backend.playback(command).await {
                     backend.emit(Event::Notice(explain(&e)));
+                    if seeking {
+                        backend.undo_seek();
+                    }
                 }
             } else {
                 let backend = backend.clone();
@@ -367,7 +392,7 @@ impl Backend {
 
     /// Never waits for the network, so the slider stays immediate.
     async fn set_volume(&self, level: u16) {
-        *self.volume.lock().await = level;
+        self.volume.store(level, Ordering::Relaxed);
         let here = Soloist::is_set_up()
             && self.cluster.borrow().as_ref().is_none_or(|c| {
                 c.active_device_id.is_empty() || soloist::device_in(c).as_ref() == Some(&c.active_device_id)
@@ -380,7 +405,7 @@ impl Backend {
     }
 
     async fn start_engine(self: &Arc<Self>) -> Result<Engine> {
-        let (engine, streams) = Engine::start(*self.volume.lock().await).await?;
+        let (engine, streams) = Engine::start(self.volume.load(Ordering::Relaxed)).await?;
         let library = Library::new(engine.session());
         *self.library.write().await = Some(library.clone());
         tokio::spawn(self.clone().forward(streams, library, engine.session().device_id().to_owned()));
@@ -466,7 +491,7 @@ impl Backend {
     }
 
     async fn connect(self: &Arc<Self>, sound: Sound) -> Result<()> {
-        *self.volume.lock().await = sound.volume;
+        self.volume.store(sound.volume, Ordering::Relaxed);
         *self.sound.lock().await = Some(sound);
         let engine = self.start_engine().await?;
         *self.engine.lock().await = Some(engine);
@@ -485,6 +510,13 @@ impl Backend {
             self.use_soloist();
         }
         let library = self.library().await?;
+        let (backend, known) = (self.clone(), library.clone());
+        tokio::spawn(async move {
+            // The song from the last run came from a file that only has its name.
+            if let Some(last) = backend.asleep.lock().await.clone() {
+                backend.show_origin(&known, &last.uri, &last.context, &mut Shown::default()).await;
+            }
+        });
         let (playlists, saved) = futures::try_join!(library.playlists(), library.saved())?;
         self.emit(Event::Ready { playlists: playlists.clone(), saved, liked: library.liked_uri() });
         if !ready {
@@ -495,15 +527,24 @@ impl Backend {
         Ok(())
     }
 
+    /// The bar is already at the new place, this takes it back to the real one.
+    fn undo_seek(&self) {
+        self.emit(Event::SeekRefused);
+        if let Some(cluster) = self.cluster.borrow().as_ref() {
+            self.emit(place_in(&cluster.player_state));
+        }
+    }
+
     /// While only the last run's song is shown, the buttons act on that.
     async fn wake(&self, command: Command) -> Option<Command> {
         let mut asleep = self.asleep.lock().await;
         let Some(last) = asleep.as_mut() else { return Some(command) };
         match command {
             // Nothing is loaded yet, so there is nothing to skip from either.
-            Command::Play | Command::PlayPause | Command::Next | Command::Previous => {
+            Command::Play | Command::PlayPause | Command::Next => {
                 return Some(Command::Resume(last.clone()));
             }
+            Command::Previous => return Some(Command::Resume(Last { position_ms: 0, ..last.clone() })),
             Command::Seek(ms) => {
                 last.position_ms = ms;
                 self.emit(Event::Paused(ms));
@@ -539,6 +580,9 @@ impl Backend {
             self.save_last().await;
         }
         let Some(command) = self.wake(command).await else { return Ok(()) };
+        let restarts = matches!(command, Command::Previous)
+            && self.cluster.borrow().as_ref().is_some_and(|c| remote::restarts(&c.player_state));
+        let command = if restarts { Command::Seek(0) } else { command };
         let mut slot = self.engine.lock().await;
         if matches!(command, Command::Shutdown | Command::SignOut) {
             if let Some(engine) = slot.take() {
@@ -593,7 +637,7 @@ impl Backend {
             Command::Previous => engine.previous(),
             Command::Seek(ms) => engine.seek(ms),
             Command::Volume(volume) => {
-                *self.volume.lock().await = volume;
+                self.volume.store(volume, Ordering::Relaxed);
                 engine.set_volume(volume)
             }
             Command::Shuffle(on) => engine.shuffle(on),
@@ -742,7 +786,7 @@ impl Backend {
 
 impl Backend {
     async fn soloist_device(&self) -> Result<String> {
-        let volume = *self.volume.lock().await;
+        let volume = self.volume.load(Ordering::Relaxed);
         let mut clusters = self.cluster.subscribe();
         let mut deadline = tokio::time::Instant::now() + SOLOIST_TIMEOUT;
         let mut started = tokio::time::Instant::now();
@@ -936,19 +980,45 @@ impl Backend {
                 log::warn!("remembering the song: {e:#}");
             }
         }
-        self.emit(if running { Event::Playing(position) } else { Event::Paused(position) });
+        self.emit(place_in(state));
         self.emit(Event::Shuffle(state.options.shuffling_context));
         self.emit(Event::Repeat {
             context: state.options.repeating_context,
             track: state.options.repeating_track,
         });
-        if let Some(device) = cluster.device.get(&cluster.active_device_id) {
-            self.emit(Event::Volume(device.volume.min(u16::MAX.into()) as u16));
+        let volume = cluster.device.get(&cluster.active_device_id).map(|device| device.volume);
+        // Only news counts, Soloist tells changes from this computer sooner than Spotify does.
+        if let Some(level) = volume.filter(|_| volume != shown.volume) {
+            self.emit(Event::Volume(level.min(u16::MAX.into()) as u16));
         }
+        shown.volume = volume;
         let next: Vec<_> = state.next_tracks.iter().map(|t| t.uri.clone()).collect();
         if next != shown.queue {
             shown.queue = next.clone();
             self.show_queue(library, next.into_iter()).await;
+        }
+        if shown.track == uri && !uri.is_empty() {
+            let wanted = (uri, state.context_uri.clone());
+            if shown.origin_sent != wanted {
+                self.show_origin(library, &wanted.0, &wanted.1, shown).await;
+                shown.origin_sent = wanted;
+            }
+        }
+    }
+
+    async fn show_origin(&self, library: &Library, song: &str, context: &str, shown: &mut Shown) {
+        if shown.context != context {
+            shown.from = library.origin(context).await.unwrap_or_else(|e| {
+                log::warn!("where it plays from: {e:#}");
+                None
+            });
+            shown.context = context.to_owned();
+        }
+        // Known already, so this asks nobody.
+        if let Ok(mut tracks) = library.tracks(&[song.to_owned()]).await
+            && let Some(track) = tracks.pop()
+        {
+            self.emit(Event::Origin { track, from: shown.from.clone() });
         }
     }
 
@@ -959,6 +1029,11 @@ impl Backend {
             Err(e) => log::warn!("queue lookup: {e}"),
         }
     }
+}
+
+fn place_in(state: &PlayerState) -> Event {
+    let position = remote::position_ms(state);
+    if state.is_playing && !state.is_paused { Event::Playing(position) } else { Event::Paused(position) }
 }
 
 /// Bare status codes help nobody.
@@ -981,6 +1056,11 @@ fn start_list(engine: &Engine, command: Command) -> Result<()> {
 #[derive(Default)]
 struct Shown {
     track: String,
+    /// Where `from` was looked up for, and with which song it was sent.
+    context: String,
+    from: Option<Source>,
+    origin_sent: (String, String),
+    volume: Option<u32>,
     last: Last,
     queue: Vec<String>,
 }

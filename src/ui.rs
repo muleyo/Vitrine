@@ -1,3 +1,4 @@
+mod progress;
 mod search;
 mod settings;
 mod setup;
@@ -13,9 +14,9 @@ use std::{
 use futures::StreamExt;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Corners, CursorStyle, Decorations, Div, ElementId,
-    Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, MouseButton, MouseDownEvent,
+    Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveText, KeyBinding, MouseButton, MouseDownEvent,
     MouseMoveEvent, NoAction, ObjectFit, Pixels, Point, ResizeEdge, SharedString, Size,
-    Stateful, Svg, UniformListScrollHandle, Window, WindowControlArea, actions, canvas, div, ease_out_quint, img, prelude::*, px, relative,
+    Stateful, StyledText, Svg, UniformListScrollHandle, Window, WindowControlArea, actions, canvas, div, ease_out_quint, img, prelude::*, px, relative,
     svg, uniform_list,
 };
 use tokio::sync::mpsc;
@@ -126,6 +127,9 @@ struct NowPlaying {
     repeat: bool,
     repeat_track: bool,
     quality: String,
+    /// Known a moment after the rest.
+    track: Option<Track>,
+    from: Option<Source>,
 }
 
 impl NowPlaying {
@@ -175,6 +179,7 @@ pub struct Shell {
     sidebar_motion: Smooth,
     panel_motion: Smooth,
     now: NowPlaying,
+    progress: progress::Progress,
     queue: Vec<Track>,
     devices: Vec<Device>,
     panel: Option<Panel>,
@@ -219,8 +224,9 @@ impl Shell {
 
         // Drives the progress bar and hides old notices.
         cx.spawn(async move |this, cx| {
+            let mut wait = Duration::ZERO;
             loop {
-                cx.background_executor().timer(Duration::from_millis(500)).await;
+                cx.background_executor().timer(wait).await;
                 let tick = this.update(cx, |this, cx| {
                     let expired = this.notice.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs() >= 5);
                     if expired {
@@ -229,9 +235,11 @@ impl Shell {
                     if expired || this.now.since.is_some() {
                         cx.notify();
                     }
+                    this.beat()
                 });
-                if tick.is_err() {
-                    break;
+                match tick {
+                    Ok(next) => wait = next,
+                    Err(_) => break,
                 }
             }
         })
@@ -283,6 +291,7 @@ impl Shell {
             sidebar_motion: Smooth::default(),
             panel_motion: Smooth::default(),
             now: NowPlaying::default(),
+            progress: Default::default(),
             queue: Vec::new(),
             devices: Vec::new(),
             panel: None,
@@ -442,6 +451,7 @@ impl Shell {
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Ready { playlists, saved, liked } => {
+                self.tell_desktop(Update::Volume(self.config.volume));
                 self.liked = liked;
                 self.phase = Phase::Ready;
                 self.playlists = playlists;
@@ -522,27 +532,36 @@ impl Shell {
                     cover: cover.clone(),
                     duration_ms,
                 });
-                self.now = NowPlaying {
-                    uri,
-                    name,
-                    byline,
-                    cover,
-                    duration_ms,
-                    position_ms: 0,
-                    since: None,
-                    ..std::mem::take(&mut self.now)
-                };
+                self.jump(cx, |this| {
+                    this.forget_seek();
+                    this.now = NowPlaying {
+                        uri,
+                        name,
+                        byline,
+                        cover,
+                        duration_ms,
+                        position_ms: 0,
+                        since: None,
+                        track: None,
+                        from: None,
+                        ..std::mem::take(&mut this.now)
+                    };
+                });
             }
             Event::Playing(position) => {
-                self.now.position_ms = position;
-                self.now.since = Some(Instant::now());
+                self.played_to(position, true, cx);
                 self.tell_desktop(Update::Playing(position));
             }
             Event::Paused(position) => {
-                self.now.position_ms = position;
-                self.now.since = None;
+                self.played_to(position, false, cx);
                 self.tell_desktop(Update::Paused(position));
             }
+            Event::Origin { track, from } if track.uri == self.now.uri => {
+                self.now.track = Some(track);
+                self.now.from = from;
+            }
+            Event::Origin { .. } => {}
+            Event::SeekRefused => self.forget_seek(),
             Event::Stopped => {
                 self.now.position_ms = self.now.position();
                 self.now.since = None;
@@ -550,7 +569,11 @@ impl Shell {
             }
             // Late answers would drag the slider back to where it was.
             Event::Volume(_) if self.volume_set.is_some_and(|at| at.elapsed() < VOLUME_SETTLES) => {}
-            Event::Volume(volume) => self.config.volume = volume,
+            Event::Volume(volume) => {
+                self.config.volume = volume;
+                self.tell_desktop(Update::Volume(volume));
+            }
+            Event::AskVolume(volume) => self.set_volume(volume, cx),
             Event::Crossfade(crossfade) => self.crossfade = Some(crossfade),
             Event::Shuffle(on) => self.now.shuffle = on,
             Event::PlayingQuality(label) => self.now.quality = label,
@@ -617,6 +640,7 @@ impl Shell {
         self.config.volume = volume;
         self.volume_set = Some(Instant::now());
         self.send(Command::Volume(volume));
+        self.tell_desktop(Update::Volume(volume));
         cx.notify();
     }
 
@@ -1171,28 +1195,69 @@ impl Shell {
         tile(("home-playlist", ix), self.tile_width, art, &playlist.name, by, source, &playlist.uri, cx)
     }
 
+    /// The page the song is played from, or its album when that has no page.
+    fn playing_from(&self) -> Option<Source> {
+        match &self.now.from {
+            Some(Source::Playlist(playlist)) => {
+                // The one from the library knows whether it can be changed.
+                let own = self.playlists.iter().find(|p| p.uri == playlist.uri);
+                Some(Source::Playlist(own.unwrap_or(playlist).clone()))
+            }
+            Some(source) => Some(source.clone()),
+            None => {
+                let album = &self.now.track.as_ref()?.album;
+                (!album.uri.is_empty()).then(|| Source::Album(album.clone()))
+            }
+        }
+    }
+
+    /// The artists as one text, so long names still end in dots, each leading to its own page.
+    fn now_artists(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(track) = self.now.track.as_ref().filter(|t| !t.artists.is_empty()) else {
+            return self.now.byline.clone().into_any_element();
+        };
+        let shell = cx.entity();
+        let artists = track.artists.clone();
+        let ranges = name_ranges(&artists);
+        InteractiveText::new("now-artists", StyledText::new(names(&artists)))
+            .on_click(ranges, move |ix, _, cx| {
+                let source = Source::Artist(artists[ix].clone());
+                shell.update(cx, |this, cx| this.open(source, cx));
+            })
+            .into_any_element()
+    }
+
     fn dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let now = &self.now;
         let idle = now.uri.is_empty();
         let duration = now.duration_ms;
         let shuffle = now.shuffle;
-        let commands = self.commands.clone();
         let shell = cx.entity();
+        let source = self.playing_from();
+        let song = div().id("now-name").truncate().font_weight(FontWeight::SEMIBOLD).child(now.name.clone());
+        let artwork = div().id("now-cover").flex_none().child(fade_in(
+            cover(now.cover.clone(), px(52.), px(10.)),
+            SharedString::from(format!("artwork-{}", now.uri)),
+        ));
         let title = div()
             .flex()
             .items_center()
             .gap_3()
             .w(relative(0.28))
             .min_w_0()
-            .child(fade_in(
-                cover(now.cover.clone(), px(52.), px(10.)),
-                SharedString::from(format!("artwork-{}", now.uri)),
-            ))
+            .when_some(now.track.clone(), |d, track| {
+                d.on_mouse_down(MouseButton::Right, right_click(Target::Track(track), cx))
+            })
+            .child(artwork.when_some(source.clone(), |d, source| {
+                d.cursor_pointer().hover(|s| s.opacity(0.85)).on_click(opens(source, cx))
+            }))
             .child(
                 div()
                     .min_w_0()
-                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(now.name.clone()))
-                    .child(div().truncate().text_sm().text_color(theme::muted()).child(now.byline.clone()))
+                    .child(song.when_some(source, |d, source| {
+                        d.cursor_pointer().hover(|s| s.underline()).on_click(opens(source, cx))
+                    }))
+                    .child(div().truncate().text_sm().text_color(theme::muted()).child(self.now_artists(cx)))
                     .when(self.plays_here() && !now.quality.is_empty(), |d| {
                         d.child(div().truncate().text_xs().text_color(theme::accent()).child(now.quality.clone()))
                     }),
@@ -1244,17 +1309,8 @@ impl Shell {
             .gap_2()
             .text_xs()
             .text_color(theme::faint())
-            .child(div().w(px(42.)).flex().justify_end().child(clock(now.position())))
-            .child(slider(
-                "seek",
-                now.position() as f32 / duration.max(1) as f32,
-                false,
-                move |fraction, _, _| {
-                    if duration > 0 {
-                        let _ = commands.send(Command::Seek((duration as f32 * fraction) as u32));
-                    }
-                },
-            ))
+            .child(div().w(px(42.)).flex().justify_end().child(clock(self.played_time())))
+            .child(self.progress_bar(cx))
             .child(div().w(px(42.)).child(clock(duration)));
 
         let extras = div()
@@ -1275,7 +1331,6 @@ impl Shell {
             .child(div().w(px(110.)).flex().child(slider(
                 "volume",
                 self.config.volume as f32 / u16::MAX as f32,
-                true,
                 move |fraction, _, cx| {
                     shell.update(cx, |this, cx| this.set_volume((fraction * u16::MAX as f32) as u16, cx))
                 },
@@ -1423,6 +1478,8 @@ impl Shell {
             }
             if let Source::Playlist(playlist) = &self.source
                 && playlist.editable
+                // The song in the player can come from somewhere else.
+                && matches!(&self.body, Body::Tracks { uris, .. } if uris.contains(&track.uri))
             {
                 let (playlist, uri) = (playlist.clone(), track.uri.clone());
                 add("Remove from this playlist", Box::new(move |this, _, _| this.remove_track(&playlist, &uri)));
@@ -1631,6 +1688,9 @@ impl Render for Shell {
         }
         self.tile_width = width;
         self.find_more_near_end();
+        if self.progress.is_moving() {
+            window.request_animation_frame();
+        }
 
         let sheet = div()
             .relative()
@@ -1725,6 +1785,10 @@ impl Render for Shell {
 
 type MenuAction = Box<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
 
+fn opens(source: Source, cx: &mut Context<Shell>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |this, _: &ClickEvent, _, cx| this.open(source.clone(), cx))
+}
+
 fn right_click(
     target: Target,
     cx: &mut Context<Shell>,
@@ -1734,6 +1798,17 @@ fn right_click(
         this.menu = Some((event.position, target.clone()));
         cx.notify();
     })
+}
+
+/// Where each artist stands in `names`.
+fn name_ranges(artists: &[Artist]) -> Vec<Range<usize>> {
+    let mut start = 0;
+    let ranges = artists.iter().map(|artist| {
+        let range = start..start + artist.name.len();
+        start = range.end + ", ".len();
+        range
+    });
+    ranges.collect()
 }
 
 fn share_link(uri: &str) -> Option<String> {
@@ -2048,7 +2123,6 @@ fn artist_chips(artists: &[Artist], cx: &mut Context<Shell>) -> Div {
 fn slider(
     id: &'static str,
     fraction: f32,
-    follow_drag: bool,
     on_change: impl Fn(f32, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let track = Rc::new(Cell::new(Bounds::<Pixels>::default()));
@@ -2070,12 +2144,10 @@ fn slider(
             cx.stop_propagation();
             on_change(at(track.get(), event.position.x), window, cx)
         })
-        .when(follow_drag, |d| {
-            d.on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
-                if event.dragging() {
-                    dragged(at(track_for_drag.get(), event.position.x), window, cx)
-                }
-            })
+        .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
+            if event.dragging() {
+                dragged(at(track_for_drag.get(), event.position.x), window, cx)
+            }
         })
         .child(canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {}).absolute().inset_0())
         .child(
@@ -2115,6 +2187,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(now.position(), 1000);
+    }
+
+    #[test]
+    fn every_artist_is_found_in_the_shown_text() {
+        let artist = |name: &str| Artist { name: name.into(), ..Default::default() };
+        let artists = [artist("Björk"), artist("AC/DC"), artist("Tyler, The Creator")];
+        let text = names(&artists);
+        let shown: Vec<_> = name_ranges(&artists).into_iter().map(|range| &text[range]).collect();
+        assert_eq!(shown, ["Björk", "AC/DC", "Tyler, The Creator"]);
     }
 
     #[test]
