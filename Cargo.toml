@@ -1,0 +1,91 @@
+[package]
+name = "vitrine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "A translucent desktop player for Spotify accounts"
+license = "MIT"
+repository = "https://github.com/muleyo/Vitrine"
+publish = false
+
+[features]
+# Brings its own OpenSSL, for builds that have to run on other distributions.
+portable = ["dep:openssl", "openssl/vendored"]
+
+[dependencies]
+aes = "0.8"
+anyhow = "1"
+base64 = "0.22"
+ctr = "0.9"
+dirs = "6"
+env_logger = "0.11"
+futures = "0.3"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+hmac = "0.12"
+hostname = "0.4"
+http = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+prost = "0.14"
+protobuf = "3.7"
+rand = "0.9"
+reqwest = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
+unicode-segmentation = "1"
+
+# 0.8.0 cannot add to the queue from this side, the pinned commit can.
+[dependencies.librespot-connect]
+git = "https://github.com/librespot-org/librespot"
+rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde"
+[dependencies.librespot-core]
+git = "https://github.com/librespot-org/librespot"
+rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde"
+[dependencies.librespot-metadata]
+git = "https://github.com/librespot-org/librespot"
+rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde"
+[dependencies.librespot-oauth]
+git = "https://github.com/librespot-org/librespot"
+rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde"
+[dependencies.librespot-playback]
+git = "https://github.com/librespot-org/librespot"
+rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde"
+default-features = false
+features = ["native-tls"]
+[dependencies.librespot-protocol]
+git = "https://github.com/librespot-org/librespot"
+rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+# Its default tokio feature would switch zbus over for gpui as well.
+ksni = { version = "0.4", default-features = false, features = ["zruntime"] }
+libc = "0.2"
+librespot-playback = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["pulseaudio-backend"] }
+mpris-server = "0.11"
+openssl = { version = "0.10", optional = true }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+
+[target.'cfg(windows)'.dependencies]
+librespot-playback = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rodio-backend"] }
+tokio = { version = "1", features = ["net"] }
+tray-icon = { version = "0.21", default-features = false }
+windows = { version = "0.62", features = ["Foundation", "Media", "Media_Playback", "Storage_Streams"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true

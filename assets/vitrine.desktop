@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Vitrine
+GenericName=Music Player
+Comment=Translucent player for Spotify accounts
+Exec=vitrine
+Icon=vitrine
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=vitrine
