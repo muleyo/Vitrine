@@ -144,7 +144,8 @@ impl Shell {
     fn library_groups(&self, cx: &mut Context<Self>) -> Div {
         let library = &self.library;
         let filled = Group::ALL.into_iter().filter(|g| library.entries.iter().any(|e| Group::of(&e.source) == *g));
-        div().flex().gap_2().px_1().children(filled.map(|group| {
+        // Wide desktop fonts may not fit all four in one row.
+        div().flex().flex_none().flex_wrap().gap_2().px_1().children(filled.map(|group| {
             let active = library.group == Some(group);
             chip(("group", group as usize), group.label(), active).px_2().on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {

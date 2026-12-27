@@ -48,7 +48,7 @@ use crate::{
 const EDGE: Pixels = px(8.);
 const RADIUS: Pixels = px(16.);
 const ROW: Pixels = px(54.);
-const SIDEBAR: Pixels = px(300.);
+const SIDEBAR: Pixels = px(330.);
 const GAP: Pixels = px(12.);
 const SMALLEST_TILE: Pixels = px(166.);
 const VOLUME_STEP: i32 = u16::MAX as i32 / 20;
