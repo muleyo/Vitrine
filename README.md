@@ -12,7 +12,7 @@ Written in Rust, for Linux and Windows.
 
 [Install](#install) · [First start](#first-start) · [Build it yourself](#build-it-yourself) · [Good to know](#good-to-know)
 
-<img src="docs/settings.webp" width="640" alt="Vitrine's settings with the equalizer">
+<img src="docs/home.webp" width="860" alt="Vitrine's home page with the library on the left">
 
 </div>
 
@@ -27,6 +27,10 @@ Written in Rust, for Linux and Windows.
 - **Feels at home.** Real window blur, tray icon, media keys, and your choice of colours.
 
 There is no browser inside. It starts quickly and stays light.
+
+<div align="center">
+<img src="docs/settings.webp" width="640" alt="The settings with the equalizer">
+</div>
 
 ## Install
 
