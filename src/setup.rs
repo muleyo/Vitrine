@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use librespot_core::authentication::Credentials;
+use librespot_core::session::Session;
 
 use crate::{child, config, pairing, soloist};
 
@@ -152,8 +152,8 @@ pub fn save_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Starts Soloist in its pairing mode and signs it in with our own login.
-pub async fn pair(login: &Credentials) -> Result<()> {
+/// Starts Soloist in its pairing mode and signs it in to our account.
+pub async fn pair(session: &Session) -> Result<()> {
     std::fs::create_dir_all(config::cache_dir())?;
     let log = config::cache_dir().join("pairing.log");
     let output = std::fs::File::create(&log)?;
@@ -164,7 +164,7 @@ pub async fn pair(login: &Credentials) -> Result<()> {
         .stdout(output.try_clone()?)
         .stderr(output);
     let mut running = child::spawn(&mut command).context("Could not start Soloist")?;
-    let result = pair_with(&mut running, &log, login).await;
+    let result = pair_with(&mut running, &log, session).await;
     if !matches!(running.try_wait(), Ok(Some(_))) {
         let _ = running.kill();
         let _ = running.wait();
@@ -173,7 +173,7 @@ pub async fn pair(login: &Credentials) -> Result<()> {
     result
 }
 
-async fn pair_with(running: &mut std::process::Child, log: &PathBuf, login: &Credentials) -> Result<()> {
+async fn pair_with(running: &mut std::process::Child, log: &PathBuf, session: &Session) -> Result<()> {
     let ended = |log: &PathBuf| {
         let text = std::fs::read_to_string(log).unwrap_or_default();
         soloist::complaint_in(&text).map_or_else(|| anyhow!("Soloist stopped, the key may be wrong"), |e| anyhow!(e))
@@ -190,11 +190,17 @@ async fn pair_with(running: &mut std::process::Child, log: &PathBuf, login: &Cre
         }
     });
     let port = port.await.map_err(|_| anyhow!("Soloist did not get ready for pairing"))??;
-    pairing::pair(port, login).await?;
+    pairing::pair(port, session).await?;
     let finished = tokio::time::timeout(LOGIN_TIMEOUT, async {
+        let mut asked = false;
         loop {
             if let Some(status) = running.try_wait()? {
-                return if status.success() { Ok(()) } else { Err(ended(log)) };
+                return if status.success() || asked { Ok(()) } else { Err(ended(log)) };
+            }
+            // It would stay another ten seconds. Windows has no gentle way to ask, so there it may.
+            if cfg!(unix) && !asked && std::fs::read_to_string(log).is_ok_and(|text| text.contains("credentials stored")) {
+                child::ask_to_end(running);
+                asked = true;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

@@ -210,14 +210,15 @@ impl Soloist {
             }
         }
         std::fs::create_dir_all(config::cache_dir())?;
+        let log = std::fs::File::create(log_path())?;
         let mut command = Command::new(program());
         command
             .args(["--device-name", &device_name(), "--integrator-name", "vitrine"])
             .args(["--ws", "127.0.0.1:0"])
             .args(["--initial-volume", &percent(volume).to_string()])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(log_path())?);
+            .stdout(log.try_clone()?)
+            .stderr(log);
         if let Some(output) = output {
             command.args(["--audio-device", output]);
         }
@@ -229,6 +230,11 @@ impl Soloist {
     pub fn complaint(&mut self) -> Option<String> {
         self.child.as_mut()?.try_wait().ok()??;
         complaint_in(&std::fs::read_to_string(log_path()).ok()?)
+    }
+
+    /// Its login can get lost, it then runs but nobody can play on it.
+    pub fn waits_for_login(&self) -> bool {
+        self.child.is_some() && std::fs::read_to_string(log_path()).is_ok_and(|log| lost_login(&log))
     }
 
     pub fn stop(&mut self) {
@@ -304,6 +310,10 @@ fn log_path() -> PathBuf {
     config::cache_dir().join("soloist.log")
 }
 
+fn lost_login(log: &str) -> bool {
+    log.contains("waiting for login") && !log.contains("logged in as")
+}
+
 pub fn complaint_in(log: &str) -> Option<String> {
     log.lines().rev().find_map(|line| line.strip_prefix("Error: ")).map(str::to_owned)
 }
@@ -322,6 +332,8 @@ mod tests {
         let log = "client expires in 88 days\nError: another session is running\nStop it first.\n";
         assert_eq!(complaint_in(log).as_deref(), Some("another session is running"));
         assert_eq!(complaint_in("logged in\n"), None);
+        assert!(lost_login("ready\nwaiting for login, connect from your app\nrunning\n"));
+        assert!(!lost_login("ready\nrestoring session\nlogged in as someone\n"));
     }
 
     #[test]

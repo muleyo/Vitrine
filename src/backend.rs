@@ -399,6 +399,7 @@ impl Backend {
     /// Does every step that needs nobody, and stops to ask for the key.
     async fn set_up_soloist(self: &Arc<Self>, mut key: Option<String>) {
         // One at a time, a second click must not start another download.
+        let Ok(session) = self.session().await else { return };
         let Ok(mut soloist) = self.soloist.try_lock() else { return };
         soloist.stop();
         let failed = |step, e: anyhow::Error| Event::Setup(Some(SetupStep::Failed { step, message: e.to_string() }));
@@ -418,10 +419,7 @@ impl Backend {
                 Some(Missing::Key) => return self.emit(Event::Setup(Some(SetupStep::NeedsKey))),
                 Some(Missing::Pairing) if !paired => {
                     self.emit(Event::Setup(Some(SetupStep::Pairing)));
-                    let Some(login) = player::saved_login() else {
-                        return self.emit(failed(2, anyhow!("Not signed in")));
-                    };
-                    if let Err(e) = setup::pair(&login).await {
+                    if let Err(e) = setup::pair(&session).await {
                         return self.emit(failed(2, e));
                     }
                     paired = true;
@@ -726,8 +724,9 @@ impl Backend {
     async fn soloist_device(&self) -> Result<String> {
         let volume = *self.volume.lock().await;
         let mut clusters = self.cluster.subscribe();
-        let deadline = tokio::time::Instant::now() + SOLOIST_TIMEOUT;
+        let mut deadline = tokio::time::Instant::now() + SOLOIST_TIMEOUT;
         let mut started = tokio::time::Instant::now();
+        let mut paired = false;
         loop {
             // Checked again each round, it ends at once while an old one is still closing.
             self.start_soloist(volume).await?;
@@ -741,6 +740,18 @@ impl Backend {
             {
                 log::warn!("asking for devices: {e:#}");
             }
+            // Taken before the lock, signing out needs both the other way round.
+            let session = self.session().await?;
+            let mut soloist = self.soloist.lock().await;
+            if !paired && soloist.waits_for_login() {
+                soloist.stop();
+                setup::pair(&session).await?;
+                paired = true;
+                started = tokio::time::Instant::now();
+                deadline = started + SOLOIST_TIMEOUT;
+                continue;
+            }
+            drop(soloist);
             // The goodbye of the previous one can arrive late and take the new one off the list.
             if started.elapsed() >= SOLOIST_LISTED {
                 self.soloist.lock().await.stop();

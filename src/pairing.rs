@@ -1,127 +1,130 @@
 use std::time::Duration;
 
-use aes::{
-    Aes128, Aes192,
-    cipher::{BlockEncrypt, KeyInit, KeyIvInit, StreamCipher, generic_array::GenericArray},
-};
 use anyhow::{Context as _, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use hmac::{Hmac, Mac};
-use librespot_core::{authentication::Credentials, diffie_hellman::DhLocalKeys};
-use protobuf::Enum as _;
-use rand::RngCore;
+use librespot_core::session::Session;
+use prost::Message;
 use serde_json::Value;
-use sha1::{Digest, Sha1};
 
-const BLOCK: usize = 16;
+const TOKENS: &str = "https://accounts.spotify.com/api/token";
 
-/// Signs a player on this computer in with our login, as Spotify's own apps do over the network.
-pub async fn pair(port: u16, login: &Credentials) -> Result<()> {
+/// What the player wants a login code to be bound to.
+#[derive(Clone, PartialEq, Message)]
+struct Request {
+    #[prost(string, tag = "1")]
+    id: String,
+    #[prost(string, tag = "2")]
+    client: String,
+    #[prost(message, optional, tag = "3")]
+    terms: Option<Terms>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Terms {
+    #[prost(message, optional, tag = "1")]
+    keys: Option<Keys>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Keys {
+    #[prost(string, tag = "1")]
+    thumbprint: String,
+    #[prost(string, tag = "2")]
+    challenge: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Answer {
+    #[prost(string, tag = "1")]
+    id: String,
+    #[prost(message, optional, tag = "10")]
+    code: Option<Code>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Code {
+    #[prost(string, tag = "1")]
+    value: String,
+}
+
+/// Signs a player on this computer in, as Spotify's own apps do over the network.
+pub async fn pair(port: u16, session: &Session) -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
     let address = format!("http://127.0.0.1:{port}/zc");
     let info = http.get(&address).query(&[("action", "getInfo")]).send().await?.bytes().await?;
-    let info: Value = serde_json::from_slice(&info)?;
-    let device = info["deviceID"].as_str().context("The player did not say who it is")?;
-    let their_key = BASE64.decode(info["publicKey"].as_str().context("The player sent no key")?)?;
-    if let Some(kind) = info["tokenType"].as_str().filter(|kind| *kind != "default") {
-        bail!("This Soloist asks for a login Vitrine cannot give ({kind})");
-    }
-
-    let user = login.username.as_deref().context("The saved login has no user name")?;
-    let keys = DhLocalKeys::random(&mut rand::rng());
-    let blob = seal(&login_blob(user, login, device), &keys.shared_secret(&their_key));
+    let request = wanted(&serde_json::from_slice(&info)?)?;
+    let code = login_code(&http, session, &request).await?;
+    let answer = Answer { id: request.id, code: Some(Code { value: code }) };
+    let user = session.username();
     let form = [
         ("action", "addUser"),
-        ("userName", user),
-        ("blob", &blob),
-        ("clientKey", &BASE64.encode(keys.public_key())),
-        ("tokenType", "default"),
-        ("loginId", ""),
+        ("version", "2.13.0"),
+        ("tokenType", "auth_token"),
+        ("clientKey", ""),
+        ("userName", &user),
+        ("loginId", &user),
+        ("blob", &BASE64.encode(answer.encode_to_vec())),
         ("deviceName", "Vitrine"),
+        ("deviceId", session.device_id()),
     ];
-    let answer = http.post(&address).form(&form).send().await?.bytes().await?;
-    let answer: Value = serde_json::from_slice(&answer)?;
-    if answer["status"].as_i64() != Some(101) {
-        bail!("Soloist refused the login ({})", answer["statusString"].as_str().unwrap_or("no reason given"));
+    let reply = http.post(&address).form(&form).send().await?.bytes().await?;
+    let reply: Value = serde_json::from_slice(&reply)?;
+    if reply["status"].as_i64() != Some(101) {
+        bail!("Soloist refused the login ({})", reply["statusString"].as_str().unwrap_or("no reason given"));
     }
     Ok(())
 }
 
-/// The login itself, readable only for one user on one device.
-fn login_blob(user: &str, login: &Credentials, device: &str) -> String {
-    let mut data = vec![b'I'];
-    put_bytes(&mut data, user.as_bytes());
-    data.push(b'P');
-    put_int(&mut data, login.auth_type.value() as usize);
-    data.push(b'Q');
-    put_bytes(&mut data, &login.auth_data);
-    let padding = BLOCK - data.len() % BLOCK;
-    data.resize(data.len() + padding, padding as u8);
-    for at in BLOCK..data.len() {
-        data[at] ^= data[at - BLOCK];
+fn wanted(info: &Value) -> Result<Request> {
+    let packed = info["authInfo"].as_str().context("This Soloist cannot be paired by Vitrine")?;
+    Ok(Request::decode(BASE64.decode(packed)?.as_slice())?)
+}
+
+/// A code that works once and only for this player, so our own login stays here.
+async fn login_code(http: &reqwest::Client, session: &Session, request: &Request) -> Result<String> {
+    let keys = request.terms.as_ref().and_then(|t| t.keys.as_ref()).context("Soloist sent no terms")?;
+    let own = session.login5().auth_token().await?.access_token;
+    let form = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+        ("client_id", &session.client_id()),
+        ("subject_token", &own),
+        ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token"),
+        ("requested_token_type", "urn:spotify:params:oauth:authorization_code"),
+        ("audience", &request.client),
+        ("resource", "urn:spotify:resources:connect"),
+        ("scope", "streaming"),
+        ("dpop_jkt", &keys.thumbprint),
+        ("code_challenge", &keys.challenge),
+        ("code_challenge_method", "S256"),
+    ];
+    let reply = http.post(TOKENS).form(&form).send().await.map_err(reqwest::Error::without_url)?;
+    let status = reply.status();
+    let reply: Value = serde_json::from_slice(&reply.bytes().await?).unwrap_or_default();
+    match reply["access_token"].as_str() {
+        Some(code) => Ok(code.to_owned()),
+        None => bail!("Spotify gave no login for the player ({status} {})", reply["error"].as_str().unwrap_or("")),
     }
-
-    let mut key = [0u8; 24];
-    pbkdf2::pbkdf2_hmac::<Sha1>(&Sha1::digest(device), user.as_bytes(), 0x100, &mut key[..20]);
-    let hash = Sha1::digest(&key[..20]);
-    key[..20].copy_from_slice(&hash);
-    key[20..].copy_from_slice(&20u32.to_be_bytes());
-    let cipher = Aes192::new(GenericArray::from_slice(&key));
-    for block in data.as_chunks_mut::<BLOCK>().0 {
-        cipher.encrypt_block(GenericArray::from_mut_slice(block));
-    }
-    BASE64.encode(data)
-}
-
-/// Encrypts for the way there, with the key both sides worked out.
-fn seal(blob: &str, shared: &[u8]) -> String {
-    let base = Sha1::digest(shared);
-    let part = |label: &[u8]| keyed_hash(&base[..16], label);
-    let mut iv = [0u8; BLOCK];
-    rand::rng().fill_bytes(&mut iv);
-    let mut data = blob.as_bytes().to_vec();
-    let key = part(b"encryption");
-    ctr::Ctr128BE::<Aes128>::new(GenericArray::from_slice(&key[..16]), GenericArray::from_slice(&iv))
-        .apply_keystream(&mut data);
-    let checksum = keyed_hash(&part(b"checksum"), &data);
-    BASE64.encode([&iv[..], &data, &checksum].concat())
-}
-
-fn keyed_hash(key: &[u8], data: &[u8]) -> [u8; 20] {
-    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(key).expect("any key length works");
-    mac.update(data);
-    mac.finalize().into_bytes().into()
-}
-
-fn put_int(data: &mut Vec<u8>, value: usize) {
-    if value < 0x80 {
-        data.push(value as u8);
-    } else {
-        data.extend([(value & 0x7f) as u8 | 0x80, (value >> 7) as u8]);
-    }
-}
-
-fn put_bytes(data: &mut Vec<u8>, bytes: &[u8]) {
-    put_int(data, bytes.len());
-    data.extend(bytes);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use librespot_protocol::authentication::AuthenticationType;
+    use serde_json::json;
 
     #[test]
-    fn the_receiving_side_reads_the_same_login() {
-        for length in [3, 170, 227] {
-            let login = Credentials {
-                username: Some("someone".into()),
-                auth_type: AuthenticationType::AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS,
-                auth_data: (0..length).map(|n| n as u8).collect(),
-            };
-            let blob = login_blob("someone", &login, "device");
-            let read = Credentials::with_blob("someone", blob, "device").unwrap();
-            assert_eq!((read.auth_type, read.auth_data), (login.auth_type, login.auth_data));
-        }
+    fn the_players_request_is_understood() {
+        // Taken from a real answer, with the values replaced.
+        let packed = "CgJpZBIGY2xpZW50GhEKDwoFdGh1bWISBmNoYWxsZQ==";
+        let request = wanted(&json!({ "authInfo": packed })).unwrap();
+        assert_eq!((request.id.as_str(), request.client.as_str()), ("id", "client"));
+        let keys = request.terms.unwrap().keys.unwrap();
+        assert_eq!((keys.thumbprint.as_str(), keys.challenge.as_str()), ("thumb", "challe"));
+        assert!(wanted(&json!({})).is_err());
+    }
+
+    #[test]
+    fn the_answer_names_the_request_it_belongs_to() {
+        let answer = Answer { id: "id".into(), code: Some(Code { value: "code".into() }) };
+        assert_eq!(answer.encode_to_vec(), b"\x0a\x02id\x52\x06\x0a\x04code");
     }
 }

@@ -13,28 +13,22 @@ publish = false
 portable = ["dep:openssl", "openssl/vendored"]
 
 [dependencies]
-aes = "0.8"
 anyhow = "1"
 base64 = "0.22"
-ctr = "0.9"
 dirs = "6"
 env_logger = "0.11"
 futures = "0.3"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
-hmac = "0.12"
 hostname = "0.4"
 http = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 prost = "0.14"
 protobuf = "3.7"
-rand = "0.9"
 reqwest = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha1 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
 unicode-segmentation = "1"
