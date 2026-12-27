@@ -27,7 +27,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Result;
 use futures::{FutureExt, StreamExt, future::BoxFuture};
 use gpui::{
-    App, Bounds, Entity, Global, QuitMode, WindowBackgroundAppearance, WindowBounds,
+    App, Bounds, Entity, Global, QuitMode, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowHandle, WindowOptions,
     http_client::{AsyncBody, HttpClient, Request, Response, Url, http::HeaderValue},
     prelude::*,
@@ -90,6 +90,12 @@ fn show_window(cx: &mut App) {
             WindowBackgroundAppearance::Transparent
         },
         window_decorations: Some(WindowDecorations::Client),
+        // Windows would draw its own bar above ours otherwise.
+        titlebar: Some(TitlebarOptions {
+            title: Some("Vitrine".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
         app_id: Some("vitrine".into()),
         ..Default::default()
     };

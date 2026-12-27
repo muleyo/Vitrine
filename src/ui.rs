@@ -15,7 +15,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Corners, CursorStyle, Decorations, Div, ElementId,
     Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, MouseButton, MouseDownEvent,
     MouseMoveEvent, NoAction, ObjectFit, Pixels, Point, ResizeEdge, SharedString, Size,
-    Stateful, Svg, UniformListScrollHandle, Window, actions, canvas, div, ease_out_quint, img, prelude::*, px, relative,
+    Stateful, Svg, UniformListScrollHandle, Window, WindowControlArea, actions, canvas, div, ease_out_quint, img, prelude::*, px, relative,
     svg, uniform_list,
 };
 use tokio::sync::mpsc;
@@ -637,22 +637,30 @@ impl Shell {
             .gap_2()
             .h(px(54.))
             .px_3()
-            .on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, _| {
-                if event.click_count == 2 {
-                    window.zoom_window();
-                } else {
-                    window.start_window_move();
+            .map(|bar| {
+                // Windows moves and maximises by itself once it knows the area.
+                if cfg!(windows) {
+                    return bar.window_control_area(WindowControlArea::Drag);
                 }
+                bar.on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, _| {
+                    if event.click_count == 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
             })
             .child(img(icon).flex_none().size(px(28.)))
             .when(ready, |bar| {
                 bar.child(
                     icon_button("back", "back", !self.history.is_empty())
+                        .occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back(cx))),
                 )
                 .child(div().flex_1())
                 .child(
                     icon_button("home", "home", home)
+                        .occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open(Source::Home, cx))),
                 )
                 .child(
@@ -667,6 +675,7 @@ impl Shell {
                         .bg(theme::veil(0.07))
                         .border_1()
                         .border_color(theme::veil(0.09))
+                        .occlude()
                         // Keeps clicks in the field from dragging the window.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(glyph("search", theme::muted()))
@@ -676,15 +685,15 @@ impl Shell {
             .child(div().flex_1())
             .when(ready, |bar| {
                 let shown = matches!(self.source, Source::Settings);
-                bar.child(icon_button("settings", "sliders", shown).on_click(cx.listener(
+                bar.child(icon_button("settings", "sliders", shown).occlude().on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         if shown { this.back(cx) } else { this.open(Source::Settings, cx) }
                     },
                 )))
             })
-            .child(icon_button("minimize", "minimize", false).on_click(|_, window, _| window.minimize_window()))
-            .child(icon_button("maximize", "maximize", false).on_click(|_, window, _| window.zoom_window()))
-            .child(icon_button("close", "close", false).on_click(|_, window, _| window.remove_window()))
+            .child(window_button("minimize", WindowControlArea::Min, |window| window.minimize_window()))
+            .child(window_button("maximize", WindowControlArea::Max, |window| window.zoom_window()))
+            .child(window_button("close", WindowControlArea::Close, Window::remove_window))
     }
 
     fn welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1780,6 +1789,19 @@ fn glyph(name: &'static str, color: Hsla) -> Svg {
 }
 
 fn icon_button(id: impl Into<ElementId>, name: &'static str, active: bool) -> Stateful<Div> {
+    // The title bar would start a window drag otherwise.
+    button_face(id, name, active).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+/// Windows presses these itself, which is what brings up its snap menu and restores the size.
+fn window_button(name: &'static str, area: WindowControlArea, press: fn(&mut Window)) -> Stateful<Div> {
+    if cfg!(windows) {
+        return button_face(name, name, false).occlude().window_control_area(area);
+    }
+    icon_button(name, name, false).on_click(move |_, window, _| press(window))
+}
+
+fn button_face(id: impl Into<ElementId>, name: &'static str, active: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
@@ -1790,8 +1812,6 @@ fn icon_button(id: impl Into<ElementId>, name: &'static str, active: bool) -> St
         .rounded(px(10.))
         .cursor_pointer()
         .hover(|s| s.bg(theme::veil(0.1)))
-        // The title bar would start a window drag otherwise.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(glyph(name, if active { theme::accent() } else { theme::muted() }))
 }
 
