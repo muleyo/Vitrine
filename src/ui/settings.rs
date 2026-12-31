@@ -114,7 +114,7 @@ impl Shell {
 
         scroller("settings", &self.page_motion)
             .child(sound)
-            .when(equalizer::SUPPORTED, |d| d.child(self.equalizer_card(cx)))
+            .child(self.equalizer_card(cx))
             .child(look)
             .child(window)
             .child(account)
@@ -162,8 +162,13 @@ impl Shell {
 
     fn tune(&mut self, change: impl FnOnce(&mut equalizer::Settings), cx: &mut Context<Self>) {
         change(&mut self.config.equalizer);
-        self.send(Command::Equalizer(self.config.equalizer));
         cx.notify();
+    }
+
+    /// Every change interrupts the music for a moment, so it waits until a point is let go.
+    fn use_equalizer(&self) {
+        self.save_config();
+        self.send(Command::Equalizer(self.config.equalizer));
     }
 
     fn set_band(&mut self, band: usize, gain: f32, cx: &mut Context<Self>) {
@@ -186,13 +191,13 @@ impl Shell {
             chip(("preset", ix), *name, on && settings.gains == *gains).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     this.tune(|s| *s = equalizer::Settings { on: true, gains: *gains }, cx);
-                    this.save_config();
+                    this.use_equalizer();
                 },
             ))
         });
         let switch = toggle("equalizer", on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.tune(|s| s.on = !on, cx);
-            this.save_config();
+            this.use_equalizer();
         }));
         let scale = div()
             .w(SCALE_WIDTH)
@@ -223,7 +228,7 @@ impl Shell {
                 )
         });
         card("Equalizer")
-            .child(row("Shape the sound", "Drag the points. Double-click one to reset it.", switch))
+            .child(row("Shape the sound", "You hear it when you let go of a point. Double-click one to reset it.", switch))
             .child(div().flex().flex_wrap().gap_2().children(presets))
             .child(
                 div()
@@ -259,7 +264,7 @@ impl Shell {
                     if phase == DispatchPhase::Bubble {
                         shell.update(cx, |this, cx| {
                             this.held_band = None;
-                            this.save_config();
+                            this.use_equalizer();
                             cx.notify();
                         });
                     }
@@ -278,7 +283,7 @@ impl Shell {
                     let band = band_at(event.position.x, area.get());
                     if event.click_count == 2 {
                         this.set_band(band, 0., cx);
-                        this.save_config();
+                        this.use_equalizer();
                     } else {
                         this.held_band = Some(band);
                         this.set_band(band, gain_at(event.position.y, area.get()), cx);
@@ -387,7 +392,7 @@ fn toggle(id: &'static str, on: bool) -> Stateful<Div> {
 }
 
 fn frequency_label(frequency: u32) -> String {
-    if frequency < 1000 { format!("{frequency} Hz") } else { format!("{} kHz", frequency / 1000) }
+    if frequency < 1000 { format!("{frequency} Hz") } else { format!("{} kHz", frequency as f32 / 1000.) }
 }
 
 fn gain_label(gain: f32) -> String {
@@ -507,11 +512,11 @@ mod tests {
 
     #[test]
     fn the_curve_is_level_at_peaks_and_when_flat() {
-        assert_eq!(slopes(&[0.; 10]), [0.; 10]);
-        let mut gains = [0.; 10];
-        gains[4] = 6.;
+        assert_eq!(slopes(&[0.; 6]), [0.; 6]);
+        let mut gains = [0.; 6];
+        gains[2] = 6.;
         let slopes = slopes(&gains);
-        assert_eq!((slopes[3], slopes[4], slopes[5]), (0., 0., 0.));
+        assert_eq!((slopes[1], slopes[2], slopes[3]), (0., 0., 0.));
     }
 
     #[test]

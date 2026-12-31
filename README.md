@@ -21,7 +21,7 @@ Written in Rust, for Linux and Windows.
 - **Your whole library.** Playlists, liked songs, albums, artists and your mixes. Create, rename and sort out playlists right from the menu.
 - **Search with filters.** Playlists, songs, artists, albums, podcasts, profiles and audiobooks, loading more as you scroll.
 - **Lossless sound,** if your plan includes it, with crossfade and even volume.
-- **A ten band equalizer** with presets. It only touches Vitrine, not the rest of your system. *(Linux)*
+- **An equalizer** with 22 presets, the one from Spotify's own app. It only touches Vitrine, not the rest of your system.
 - **Picks up where you left off,** down to the second.
 - **Spotify Connect.** Play on your speakers, or control Vitrine from your phone.
 - **Feels at home.** Real window blur, tray icon, media keys, and your choice of colours.
@@ -77,8 +77,6 @@ sudo pacman -S --needed libpulse libxkbcommon-x11 wayland libxcb fontconfig open
 
 cargo build --release
 ```
-
-The equalizer uses PipeWire.
 
 ## Where things are kept
 

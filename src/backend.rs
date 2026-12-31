@@ -16,7 +16,7 @@ use crate::{
     setup::{self, Missing},
     last::Last,
     search::{Filter, Found, Kind, Profile, Show},
-    equalizer::{self, Equalizer},
+    equalizer,
     home::{Card, Entry, Facet, Home},
     library::{Album, Artist, ArtistPage, Library, PAGE, Playlist, Saved, Track, pick_image},
     player::{self, Device, Engine, Streams},
@@ -33,6 +33,7 @@ const SOLOIST_TIMEOUT: Duration = Duration::from_secs(20);
 const SOLOIST_LISTED: Duration = Duration::from_secs(4);
 /// Spotify needs a moment until a change shows up in the library.
 const LIBRARY_LAG: Duration = Duration::from_secs(2);
+const NEWS_LAG: Duration = Duration::from_millis(700);
 const RENEW_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 const SOLOIST_RETRY: Duration = Duration::from_millis(400);
 
@@ -209,9 +210,10 @@ struct Backend {
     cluster: watch::Sender<Option<Cluster>>,
     soloist: Mutex<Soloist>,
     sound: Mutex<Option<Sound>>,
-    equalizer: Mutex<Equalizer>,
     equalizer_wanted: watch::Sender<equalizer::Settings>,
     crossfade_wanted: watch::Sender<Option<soloist::Crossfade>>,
+    /// Set while Soloist restarts for the equalizer, the window need not see that.
+    retuning: AtomicBool,
     /// Set while a refused song is being stopped.
     stopping: AtomicBool,
     refusals: AtomicUsize,
@@ -238,9 +240,9 @@ pub fn spawn(runtime: &tokio::runtime::Handle) -> (Commands, Events) {
         cluster: watch::Sender::new(None),
         soloist: Mutex::default(),
         sound: Mutex::default(),
-        equalizer: Mutex::default(),
         equalizer_wanted: watch::Sender::new(Default::default()),
         crossfade_wanted: watch::Sender::new(None),
+        retuning: AtomicBool::new(false),
         stopping: AtomicBool::new(false),
         refusals: AtomicUsize::new(0),
         request: AtomicUsize::new(0),
@@ -307,10 +309,25 @@ pub fn spawn(runtime: &tokio::runtime::Handle) -> (Commands, Events) {
     let tuned = backend.clone();
     runtime.spawn(async move {
         let mut wanted = tuned.equalizer_wanted.subscribe();
-        // Like the volume, only the newest position of a dragged slider matters.
+        // Whatever is chosen during a restart is taken together for the next one.
         while wanted.changed().await.is_ok() {
+            let mut soloist = tuned.soloist.lock().await;
             let settings = *wanted.borrow_and_update();
-            if let Err(e) = tuned.equalizer.lock().await.apply(&settings).await {
+            if !soloist.is_out_of_tune(&settings) {
+                continue;
+            }
+            tuned.retuning.store(true, Ordering::Relaxed);
+            let retuned = soloist.retune(&settings, tuned.volume.load(Ordering::Relaxed)).await;
+            drop(soloist);
+            // What Spotify tells about the restart comes a little late.
+            tokio::time::sleep(NEWS_LAG).await;
+            tuned.retuning.store(false, Ordering::Relaxed);
+            if let Some(engine) = tuned.engine.lock().await.as_ref()
+                && let Err(e) = engine.refresh_devices().await
+            {
+                log::warn!("asking for devices: {e:#}");
+            }
+            if let Err(e) = retuned {
                 tuned.emit(Event::Notice(e.to_string()));
             }
         }
@@ -415,14 +432,13 @@ impl Backend {
     }
 
     async fn start_soloist(&self, volume: u16) -> Result<()> {
-        // Songs open new streams, only the start option covers all of them.
-        let output = self.equalizer.lock().await.is_running().then_some(equalizer::SINK);
-        let started = self.soloist.lock().await.ensure_running(volume, output);
+        let equalizer = *self.equalizer_wanted.borrow();
+        let started = self.soloist.lock().await.ensure_running(volume, &equalizer);
         match started {
             Err(e) if e.is::<soloist::Expired>() => {
                 self.emit(Event::Notice("Getting the current Soloist".into()));
                 setup::install(true).await?;
-                self.soloist.lock().await.ensure_running(volume, output)
+                self.soloist.lock().await.ensure_running(volume, &equalizer)
             }
             other => other,
         }
@@ -471,11 +487,10 @@ impl Backend {
     fn use_soloist(self: &Arc<Self>) {
         let backend = self.clone();
         tokio::spawn(async move {
-            let Some(Sound { volume, quality, levelling, equalizer }) = backend.sound.lock().await.clone() else { return };
-            let tuned = backend.equalizer.lock().await.apply(&equalizer).await;
+            let Some(Sound { volume, quality, levelling, .. }) = backend.sound.lock().await.clone() else { return };
             let started = backend.start_soloist(volume).await;
             let stored = backend.store_sound(quality, levelling).await;
-            for problem in [tuned, started, stored].into_iter().filter_map(Result::err) {
+            for problem in [started, stored].into_iter().filter_map(Result::err) {
                 backend.emit(Event::Notice(problem.to_string()));
             }
         });
@@ -494,6 +509,7 @@ impl Backend {
 
     async fn connect(self: &Arc<Self>, sound: Sound) -> Result<()> {
         self.volume.store(sound.volume, Ordering::Relaxed);
+        self.equalizer_wanted.send_replace(sound.equalizer);
         *self.sound.lock().await = Some(sound);
         let engine = self.start_engine().await?;
         *self.engine.lock().await = Some(engine);
@@ -592,7 +608,6 @@ impl Backend {
                 engine.shutdown();
             }
             self.soloist.lock().await.stop();
-            self.equalizer.lock().await.stop();
             if matches!(command, Command::SignOut) {
                 player::forget_login()?;
                 Last::forget();
@@ -899,6 +914,10 @@ impl Backend {
         loop {
             tokio::select! {
                 Some(cluster) = streams.clusters.recv() => {
+                    if self.retuning.load(Ordering::Relaxed) {
+                        self.cluster.send_replace(Some(cluster));
+                        continue;
+                    }
                     let mut devices = remote::devices(&cluster);
                     // With Soloist making the sound, our own entry cannot play anything.
                     devices.retain(|d| d.id != me || !Soloist::is_set_up());
@@ -965,10 +984,6 @@ impl Backend {
                             duration_ms: track.duration_ms,
                             ..Default::default()
                         };
-                        // Covers an equalizer that was switched on after Soloist started.
-                        if self.equalizer_wanted.borrow().on && let Err(e) = equalizer::route().await {
-                            log::warn!("equalizer: {e:#}");
-                        }
                         self.emit(Event::TrackChanged {
                             cover: pick_image(&track.album.images, 640).map(str::to_owned),
                             uri: track.uri,

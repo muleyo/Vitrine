@@ -10,14 +10,17 @@ use librespot_core::session::Session;
 use librespot_protocol::connect::Cluster;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::watch;
-use tokio_tungstenite::tungstenite::Message;
+use tokio::{net::TcpStream, sync::watch};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
-use crate::{child, config, setup};
+use crate::{child, config, equalizer, setup};
 
 pub const FILE_NAME: &str = if cfg!(windows) { "soloist.exe" } else { "soloist" };
 
 const EXPIRED: i32 = 10;
+const END_TIMEOUT: Duration = Duration::from_secs(3);
+const PAUSE_TIMEOUT: Duration = Duration::from_secs(1);
+const RETURN_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Quality {
@@ -139,11 +142,7 @@ pub enum Heard {
 /// Talks to Soloist on this computer: volume goes out, what really happens comes back.
 pub async fn link(mut volume: watch::Receiver<u16>, mut report: impl FnMut(Heard) -> bool) {
     loop {
-        // The port changes with every start, so it is read again each time.
-        if let Ok(port) = std::fs::read_to_string(data_dir().join("ws.port"))
-            && let Ok((mut socket, _)) =
-                tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", port.trim())).await
-        {
+        if let Some(mut socket) = connect().await {
             loop {
                 tokio::select! {
                     // Only the newest value is kept, so a fast drag never piles up.
@@ -165,6 +164,103 @@ pub async fn link(mut volume: watch::Receiver<u16>, mut report: impl FnMut(Heard
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn port_file() -> PathBuf {
+    data_dir().join("ws.port")
+}
+
+/// The port changes with every start, so it is read again each time.
+async fn connect() -> Option<Socket> {
+    let port = std::fs::read_to_string(port_file()).ok()?;
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", port.trim())).await.ok()?;
+    Some(socket)
+}
+
+async fn next_event(socket: &mut Socket) -> Option<Value> {
+    loop {
+        if let Message::Text(text) = socket.next().await?.ok()? {
+            return serde_json::from_str(&text).ok();
+        }
+    }
+}
+
+fn request(command: &str) -> Message {
+    Message::text(json!({ "type": "command", "command": command }).to_string())
+}
+
+/// What was going on before a restart.
+struct Place {
+    playing: bool,
+    position_ms: u64,
+}
+
+impl Place {
+    /// `None` when another device is in use, or nothing was played yet.
+    fn from_event(event: &Value) -> Option<Self> {
+        let status = event["status"].as_str().filter(|status| *status != "idle")?;
+        let position_ms = event["position"]["position_ms"].as_u64()?;
+        (event["is_active"] == true).then_some(Self { playing: status != "paused", position_ms })
+    }
+
+    /// A returning Soloist first reports the start of the song.
+    fn is_reached_in(&self, event: &Value) -> bool {
+        event["status"] == if self.playing { "playing" } else { "paused" }
+            && Self::from_event(event).is_some_and(|now| now.position_ms + 2000 >= self.position_ms)
+    }
+}
+
+/// Pauses first, only then does Soloist keep the exact position.
+async fn pause_to_restart() -> Option<Place> {
+    let mut socket = connect().await?;
+    let mut place = None;
+    let paused = tokio::time::timeout(PAUSE_TIMEOUT, async {
+        while let Some(event) = next_event(&mut socket).await {
+            if event["type"] != "playback_state" {
+                continue;
+            }
+            let Some(now) = Place::from_event(&event) else { return };
+            let was_playing = place.as_ref().is_some_and(|before: &Place| before.playing);
+            let done = !now.playing;
+            let asked = place.is_some();
+            place = Some(Place { playing: now.playing || was_playing, ..now });
+            if done || !asked && socket.send(request("pause")).await.is_err() {
+                return;
+            }
+        }
+    });
+    // Without an answer it goes on from a few seconds earlier.
+    let _ = paused.await;
+    place
+}
+
+/// Waits for the login of a new start, before that it ignores commands.
+async fn return_to(place: &Place) -> Result<()> {
+    let mut asked = false;
+    let back = tokio::time::timeout(RETURN_TIMEOUT, async {
+        loop {
+            if let Some(mut socket) = connect().await {
+                while let Some(event) = next_event(&mut socket).await {
+                    if !asked && event["type"] == "auth_state" && event["logged_in"] == true {
+                        socket.send(request(if place.playing { "play" } else { "activate" })).await?;
+                        asked = true;
+                    }
+                    if asked && event["type"] == "playback_state" && place.is_reached_in(&event) {
+                        return Ok(());
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+    match back.await {
+        Ok(result) => result,
+        // Paused or changed by someone in the meantime.
+        Err(_) if asked => Ok(()),
+        Err(_) => Err(anyhow!("Soloist did not come back, press play")),
     }
 }
 
@@ -202,6 +298,8 @@ fn quality_label(event: &Value) -> Option<String> {
 #[derive(Default)]
 pub struct Soloist {
     child: Option<Child>,
+    /// What the running one was started with.
+    equalizer: equalizer::Settings,
 }
 
 impl Soloist {
@@ -211,7 +309,7 @@ impl Soloist {
     }
 
     /// Starts the player unless it is already running.
-    pub fn ensure_running(&mut self, volume: u16, output: Option<&str>) -> Result<()> {
+    pub fn ensure_running(&mut self, volume: u16, equalizer: &equalizer::Settings) -> Result<()> {
         if let Some(child) = &mut self.child {
             match child.try_wait()? {
                 None => return Ok(()),
@@ -223,6 +321,12 @@ impl Soloist {
                 Some(status) => log::warn!("soloist ended with {status}, starting it again"),
             }
         }
+        // Without it there is still music.
+        if let Err(e) = equalizer.store() {
+            log::warn!("equalizer: {e:#}");
+        }
+        // Left behind by the last one, nobody listens there any more.
+        let _ = std::fs::remove_file(port_file());
         std::fs::create_dir_all(config::cache_dir())?;
         let log = std::fs::File::create(log_path())?;
         let mut command = Command::new(program());
@@ -233,11 +337,41 @@ impl Soloist {
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
-        if let Some(output) = output {
-            command.args(["--audio-device", output]);
-        }
         self.child = Some(child::spawn(&mut command).map_err(|e| anyhow!("Could not start Soloist: {e}"))?);
+        self.equalizer = *equalizer;
         Ok(())
+    }
+
+    /// Whether it runs and sounds different from what is wanted.
+    pub fn is_out_of_tune(&mut self, equalizer: &equalizer::Settings) -> bool {
+        let running = self.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+        running && !self.equalizer.sounds_like(equalizer)
+    }
+
+    /// It reads the equalizer only at its start. Song, place and queue are back within a second.
+    pub async fn retune(&mut self, equalizer: &equalizer::Settings, volume: u16) -> Result<()> {
+        let place = pause_to_restart().await;
+        self.end().await;
+        self.ensure_running(volume, equalizer)?;
+        match place {
+            Some(place) => return_to(&place).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Like `stop`, but nothing of it is left afterwards.
+    async fn end(&mut self) {
+        let Some(mut child) = self.child.take() else { return };
+        child::ask_to_end(&mut child);
+        let gone = tokio::time::timeout(END_TIMEOUT, async {
+            while matches!(child.try_wait(), Ok(None)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        if gone.await.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     /// Why it ended, in its own words. `None` while it runs.
@@ -392,6 +526,21 @@ mod tests {
         let event = json!({ "type": "volume_changed", "volume": 54 });
         assert_eq!(heard(&event), Some(Heard::Volume(54)));
         assert!((0..=100).all(|p| percent(level(p)) == p));
+    }
+
+    #[test]
+    fn a_restart_is_over_once_the_old_place_is_reached() {
+        let state = |status: &str, active: bool, ms: u64| {
+            json!({ "type": "playback_state", "status": status, "is_active": active, "position": { "position_ms": ms } })
+        };
+        assert!(Place::from_event(&state("playing", false, 60_000)).is_none());
+        assert!(Place::from_event(&state("idle", true, 0)).is_none());
+        let paused = Place::from_event(&state("paused", true, 60_000)).unwrap();
+        assert!(!paused.is_reached_in(&state("paused", true, 0)));
+        assert!(paused.is_reached_in(&state("paused", true, 60_000)));
+        let playing = Place::from_event(&state("buffering", true, 60_000)).unwrap();
+        assert!(!playing.is_reached_in(&state("paused", true, 60_000)));
+        assert!(playing.is_reached_in(&state("playing", true, 60_100)));
     }
 
     #[test]
