@@ -7,6 +7,7 @@ mod settings;
 mod setup;
 mod sidebar;
 mod slider;
+mod updates;
 
 use std::{
     cell::{Cell, RefCell},
@@ -30,7 +31,7 @@ use slider::slider;
 use tokio::sync::mpsc;
 
 use crate::{
-    backend::{Command, Commands, Content, DJ, Event, Events, SetupStep, Sound, Source},
+    backend::{Command, Commands, Content, DJ, Event, Events, SetupStep, Sound, Source, UpdateState},
     config::Config,
     glass,
     home::{Card, Facet, Home},
@@ -42,6 +43,7 @@ use crate::{
     smooth::Smooth,
     soloist::Crossfade,
     theme,
+    update::{Install, Release},
 };
 
 /// Invisible margin that catches resize drags.
@@ -210,6 +212,11 @@ pub struct Shell {
     setup: Option<SetupStep>,
     key_field: Entity<Field>,
     notice: Fading<(String, Instant)>,
+    install: Option<Install>,
+    update: UpdateState,
+    update_card: Fading<Release>,
+    /// The version the user does not want to hear about for now.
+    update_later: Option<String>,
 }
 
 impl Shell {
@@ -338,7 +345,12 @@ impl Shell {
             setup: None,
             key_field,
             notice: Fading::default(),
+            install: Install::of_this_app(),
+            update: UpdateState::default(),
+            update_card: Fading::default(),
+            update_later: None,
         };
+        this.send(Command::WatchUpdates(this.install.is_some() && this.config.look_for_updates));
         if player::has_saved_login() {
             this.connect(cx);
         }
@@ -384,8 +396,7 @@ impl Shell {
             self.send(Command::Connect(Sound {
                 volume: self.config.volume,
                 quality: self.config.quality,
-                levelling: self.config.levelling,
-                equalizer: self.config.equalizer,
+                tuning: self.tuning(),
             }));
             cx.notify();
         }
@@ -417,6 +428,7 @@ impl Shell {
             self.menu.settle(still),
             self.dialog.settle(still),
             self.notice.settle(still),
+            self.update_card.settle(still),
         ];
         moving.contains(&true)
     }
@@ -640,6 +652,7 @@ impl Shell {
                 }
             }
             Event::Notice(message) => self.notice.open((message, Instant::now())),
+            Event::Update(state) => self.update_news(state, cx),
             Event::TrackChanged { uri, name, byline, cover, duration_ms } => {
                 self.tell_desktop(Update::Track {
                     name: name.clone(),
@@ -1808,6 +1821,7 @@ impl Render for Shell {
                 let size = window.viewport_size() - gpui::size(margin.left + margin.right, margin.top + margin.bottom);
                 self.context_menu(*at - gpui::point(margin.left, margin.top), target, fade, size, cx)
             }))
+            .children(self.update_card.drawn().and_then(|(release, fade)| self.update_popup(release, fade, cx)))
             .children(self.dialog.drawn().map(|(dialog, fade)| self.dialog_sheet(dialog, fade, cx)))
             .children(self.notice.drawn().map(|((message, _), fade)| {
                 div()

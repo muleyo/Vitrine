@@ -54,14 +54,27 @@ impl Quality {
     }
 }
 
-/// Soloist takes these from Spotify's servers, not from local options.
-pub async fn store_settings(
-    session: &Session,
-    device: &str,
-    quality: Quality,
-    levelling: bool,
-) -> Result<()> {
-    settings_call(session, "WriteDeviceValue", settings_request(device, quality, levelling)).await?;
+/// What Soloist takes only at its start.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tuning {
+    /// The same volume for all songs. Spotify keeps this too, but Soloist does not follow it.
+    pub levelling: bool,
+    pub equalizer: equalizer::Settings,
+}
+
+impl Tuning {
+    fn sounds_like(&self, other: &Self) -> bool {
+        self.levelling == other.levelling && self.equalizer.sounds_like(&other.equalizer)
+    }
+
+    fn options(&self) -> [&'static str; 2] {
+        ["--volume-normalization", if self.levelling { "normal" } else { "off" }]
+    }
+}
+
+/// Soloist takes the quality from Spotify's servers, not from a local option.
+pub async fn store_quality(session: &Session, device: &str, quality: Quality) -> Result<()> {
+    settings_call(session, "WriteDeviceValue", quality_request(device, quality)).await?;
     Ok(())
 }
 
@@ -122,13 +135,10 @@ async fn settings_call(session: &Session, method: &str, body: Value) -> Result<V
     Ok(serde_json::from_slice(&response.bytes().await.map_err(reqwest::Error::without_url)?)?)
 }
 
-fn settings_request(device: &str, quality: Quality, levelling: bool) -> Value {
+fn quality_request(device: &str, quality: Quality) -> Value {
     json!({
         "device_descriptor": { "device_id": device },
-        "field": [
-            { "id": "AUDIO_QUALITY", "value": { "int_value": quality.level() } },
-            { "id": "NORMALIZE", "value": { "bool_value": levelling } },
-        ],
+        "field": [{ "id": "AUDIO_QUALITY", "value": { "int_value": quality.level() } }],
     })
 }
 
@@ -299,7 +309,7 @@ fn quality_label(event: &Value) -> Option<String> {
 pub struct Soloist {
     child: Option<Child>,
     /// What the running one was started with.
-    equalizer: equalizer::Settings,
+    tuning: Tuning,
 }
 
 impl Soloist {
@@ -309,7 +319,7 @@ impl Soloist {
     }
 
     /// Starts the player unless it is already running.
-    pub fn ensure_running(&mut self, volume: u16, equalizer: &equalizer::Settings) -> Result<()> {
+    pub fn ensure_running(&mut self, volume: u16, tuning: &Tuning) -> Result<()> {
         if let Some(child) = &mut self.child {
             match child.try_wait()? {
                 None => return Ok(()),
@@ -322,7 +332,7 @@ impl Soloist {
             }
         }
         // Without it there is still music.
-        if let Err(e) = equalizer.store() {
+        if let Err(e) = tuning.equalizer.store() {
             log::warn!("equalizer: {e:#}");
         }
         // Left behind by the last one, nobody listens there any more.
@@ -334,25 +344,26 @@ impl Soloist {
             .args(["--device-name", &device_name(), "--integrator-name", "vitrine"])
             .args(["--ws", "127.0.0.1:0"])
             .args(["--initial-volume", &percent(volume).to_string()])
+            .args(tuning.options())
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
         self.child = Some(child::spawn(&mut command).map_err(|e| anyhow!("Could not start Soloist: {e}"))?);
-        self.equalizer = *equalizer;
+        self.tuning = *tuning;
         Ok(())
     }
 
     /// Whether it runs and sounds different from what is wanted.
-    pub fn is_out_of_tune(&mut self, equalizer: &equalizer::Settings) -> bool {
+    pub fn is_out_of_tune(&mut self, tuning: &Tuning) -> bool {
         let running = self.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-        running && !self.equalizer.sounds_like(equalizer)
+        running && !self.tuning.sounds_like(tuning)
     }
 
-    /// It reads the equalizer only at its start. Song, place and queue are back within a second.
-    pub async fn retune(&mut self, equalizer: &equalizer::Settings, volume: u16) -> Result<()> {
+    /// Starts it again with other sound settings. Song, place and queue are back within a second.
+    pub async fn retune(&mut self, tuning: &Tuning, volume: u16) -> Result<()> {
         let place = pause_to_restart().await;
         self.end().await;
-        self.ensure_running(volume, equalizer)?;
+        self.ensure_running(volume, tuning)?;
         match place {
             Some(place) => return_to(&place).await,
             None => Ok(()),
@@ -502,8 +513,7 @@ mod tests {
 
     #[test]
     fn lossless_uses_the_number_the_service_expects() {
-        let request = settings_request("dev", Quality::Lossless, true);
-        assert_eq!(request["field"][1]["value"]["bool_value"], true);
+        let request = quality_request("dev", Quality::Lossless);
         assert_eq!(request["device_descriptor"]["device_id"], "dev");
         assert_eq!(request["field"][0]["id"], "AUDIO_QUALITY");
         assert_eq!(request["field"][0]["value"]["int_value"], 6);
@@ -526,6 +536,14 @@ mod tests {
         let event = json!({ "type": "volume_changed", "volume": 54 });
         assert_eq!(heard(&event), Some(Heard::Volume(54)));
         assert!((0..=100).all(|p| percent(level(p)) == p));
+    }
+
+    #[test]
+    fn levelling_reaches_soloist_and_counts_as_a_change() {
+        let on = Tuning { levelling: true, ..Default::default() };
+        let off = Tuning { levelling: false, ..on };
+        assert_eq!((on.options()[1], off.options()[1]), ("normal", "off"));
+        assert!(on.sounds_like(&on) && !on.sounds_like(&off));
     }
 
     #[test]

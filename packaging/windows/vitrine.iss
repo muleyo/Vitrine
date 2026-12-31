@@ -41,3 +41,28 @@ Name: "{autodesktop}\Vitrine"; Filename: "{app}\vitrine.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\vitrine.exe"; Description: "{cm:LaunchProgram,Vitrine}"; Flags: nowait postinstall skipifsilent
+; Vitrine starts this installer for an update and expects to be back afterwards.
+Filename: "{app}\vitrine.exe"; Flags: nowait; Check: IsUpdate
+
+[Code]
+function IsUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:update|no}') = 'yes';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Tries: Integer;
+begin
+  Result := '';
+  if not IsUpdate then
+    Exit;
+  // A running program cannot be written to, so this waits until Vitrine has ended.
+  for Tries := 1 to 150 do
+    try
+      TFileStream.Create(ExpandConstant('{app}\vitrine.exe'), fmOpenReadWrite).Free;
+      Exit;
+    except
+      Sleep(200);
+    end;
+end;

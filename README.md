@@ -45,6 +45,8 @@ Get the latest version from the [releases page](https://github.com/muleyo/Vitrin
 
 The Windows version is new and hasn't seen much use yet. If something is off, please [open an issue](https://github.com/muleyo/Vitrine/issues).
 
+Vitrine asks GitHub for new versions and tells you about them. On Windows it can install them itself, on Linux you update it the way you installed it. You can switch this off in the settings.
+
 You need **Spotify Premium**.
 
 ## First start

@@ -18,6 +18,7 @@ pub struct Config {
     pub equalizer: equalizer::Settings,
     /// Closing the window keeps the music playing.
     pub close_to_tray: bool,
+    pub look_for_updates: bool,
     pub accent: usize,
     pub tone: usize,
 }
@@ -32,6 +33,7 @@ impl Default for Config {
             levelling: true,
             equalizer: equalizer::Settings::default(),
             close_to_tray: true,
+            look_for_updates: true,
             accent: 0,
             tone: 0,
         }

@@ -22,6 +22,7 @@ mod soloist;
 mod theme;
 mod tray;
 mod ui;
+mod update;
 
 use std::{sync::Arc, time::Duration};
 
@@ -137,6 +138,8 @@ fn window_icon() -> Option<Arc<image::RgbaImage>> {
 
 fn main() -> Result<()> {
     env_logger::init();
+    #[cfg(windows)]
+    update::finish();
     let (requests, mut asked) = futures::channel::mpsc::unbounded();
     if !tray::claim_instance(requests.clone()) {
         return Ok(());

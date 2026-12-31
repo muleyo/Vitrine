@@ -16,12 +16,12 @@ use crate::{
     setup::{self, Missing},
     last::Last,
     search::{Filter, Found, Kind, Profile, Show},
-    equalizer,
     home::{Card, Entry, Facet, Home},
     library::{Album, Artist, ArtistPage, Library, PAGE, Playlist, Saved, Track, pick_image},
     player::{self, Device, Engine, Streams},
     remote::{self, Remote},
-    soloist::{self, Heard, Quality, Soloist},
+    soloist::{self, Heard, Quality, Soloist, Tuning},
+    update::{self, Install, Release},
 };
 
 const QUEUE_SHOWN: usize = 50;
@@ -35,6 +35,7 @@ const SOLOIST_LISTED: Duration = Duration::from_secs(4);
 const LIBRARY_LAG: Duration = Duration::from_secs(2);
 const NEWS_LAG: Duration = Duration::from_millis(700);
 const RENEW_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+const LOOK_FOR_UPDATES_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 const SOLOIST_RETRY: Duration = Duration::from_millis(400);
 
 pub const DJ: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
@@ -92,8 +93,7 @@ impl Source {
 pub struct Sound {
     pub volume: u16,
     pub quality: Quality,
-    pub levelling: bool,
-    pub equalizer: equalizer::Settings,
+    pub tuning: Tuning,
 }
 
 #[derive(Clone, Debug)]
@@ -101,9 +101,9 @@ pub enum Command {
     Connect(Sound),
     /// Goes on with the setup, with a key once it was asked for.
     SetUpSoloist { key: Option<String> },
-    /// Quality and levelling, kept by Spotify for this device.
-    SoundSettings { quality: Quality, levelling: bool },
-    Equalizer(equalizer::Settings),
+    /// Kept by Spotify for this device.
+    Quality(Quality),
+    Tuning(Tuning),
     Crossfade(soloist::Crossfade),
     SignOut,
     Open(Source),
@@ -133,6 +133,10 @@ pub enum Command {
     CreatePlaylist { name: String, first: Option<String> },
     RenamePlaylist { playlist: Playlist, name: String },
     KeepPlaylist { playlist: Playlist, kept: bool },
+    /// Whether to look for updates every now and then.
+    WatchUpdates(bool),
+    LookForUpdate,
+    InstallUpdate(Release),
     Shutdown,
 }
 
@@ -156,6 +160,20 @@ pub enum SetupStep {
     NeedsKey,
     Pairing,
     Failed { step: usize, message: String },
+}
+
+/// What is known about a newer version.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum UpdateState {
+    #[default]
+    Unknown,
+    Looking,
+    Newest,
+    Found(Release),
+    Fetching(Release, u8),
+    /// Waits for Vitrine to quit.
+    Ready,
+    Failed(Option<Release>, String),
 }
 
 #[derive(Debug)]
@@ -195,6 +213,7 @@ pub enum Event {
     Repeat { context: bool, track: bool },
     /// What Soloist reports for the current song, empty when unknown.
     PlayingQuality(String),
+    Update(UpdateState),
 }
 
 pub type Commands = mpsc::UnboundedSender<Command>;
@@ -210,9 +229,10 @@ struct Backend {
     cluster: watch::Sender<Option<Cluster>>,
     soloist: Mutex<Soloist>,
     sound: Mutex<Option<Sound>>,
-    equalizer_wanted: watch::Sender<equalizer::Settings>,
+    tuning_wanted: watch::Sender<Tuning>,
     crossfade_wanted: watch::Sender<Option<soloist::Crossfade>>,
-    /// Set while Soloist restarts for the equalizer, the window need not see that.
+    updates_wanted: watch::Sender<bool>,
+    /// Set while Soloist restarts for a change of the sound, the window need not see that.
     retuning: AtomicBool,
     /// Set while a refused song is being stopped.
     stopping: AtomicBool,
@@ -240,8 +260,9 @@ pub fn spawn(runtime: &tokio::runtime::Handle) -> (Commands, Events) {
         cluster: watch::Sender::new(None),
         soloist: Mutex::default(),
         sound: Mutex::default(),
-        equalizer_wanted: watch::Sender::new(Default::default()),
+        tuning_wanted: watch::Sender::new(Default::default()),
         crossfade_wanted: watch::Sender::new(None),
+        updates_wanted: watch::Sender::new(false),
         retuning: AtomicBool::new(false),
         stopping: AtomicBool::new(false),
         refusals: AtomicUsize::new(0),
@@ -290,6 +311,18 @@ pub fn spawn(runtime: &tokio::runtime::Handle) -> (Commands, Events) {
             tokio::time::sleep(RENEW_EVERY).await;
         }
     });
+    let looking = backend.clone();
+    runtime.spawn(async move {
+        let mut wanted = looking.updates_wanted.subscribe();
+        while wanted.wait_for(|on| *on).await.is_ok() {
+            match looking.look_for_update().await {
+                Ok(state) => looking.emit(Event::Update(state)),
+                // Nobody asked, so nobody needs to hear about it.
+                Err(e) => log::warn!("looking for updates: {e:#}"),
+            }
+            let _ = tokio::time::timeout(LOOK_FOR_UPDATES_EVERY, wanted.changed()).await;
+        }
+    });
     let faded = backend.clone();
     runtime.spawn(async move {
         let mut wanted = faded.crossfade_wanted.subscribe();
@@ -308,16 +341,16 @@ pub fn spawn(runtime: &tokio::runtime::Handle) -> (Commands, Events) {
     });
     let tuned = backend.clone();
     runtime.spawn(async move {
-        let mut wanted = tuned.equalizer_wanted.subscribe();
+        let mut wanted = tuned.tuning_wanted.subscribe();
         // Whatever is chosen during a restart is taken together for the next one.
         while wanted.changed().await.is_ok() {
             let mut soloist = tuned.soloist.lock().await;
-            let settings = *wanted.borrow_and_update();
-            if !soloist.is_out_of_tune(&settings) {
+            let tuning = *wanted.borrow_and_update();
+            if !soloist.is_out_of_tune(&tuning) {
                 continue;
             }
             tuned.retuning.store(true, Ordering::Relaxed);
-            let retuned = soloist.retune(&settings, tuned.volume.load(Ordering::Relaxed)).await;
+            let retuned = soloist.retune(&tuning, tuned.volume.load(Ordering::Relaxed)).await;
             drop(soloist);
             // What Spotify tells about the restart comes a little late.
             tokio::time::sleep(NEWS_LAG).await;
@@ -357,8 +390,12 @@ pub fn spawn(runtime: &tokio::runtime::Handle) -> (Commands, Events) {
                 backend.crossfade_wanted.send_replace(Some(crossfade));
                 continue;
             }
-            if let Command::Equalizer(settings) = command {
-                backend.equalizer_wanted.send_replace(settings);
+            if let Command::WatchUpdates(on) = command {
+                backend.updates_wanted.send_replace(on);
+                continue;
+            }
+            if let Command::Tuning(tuning) = command {
+                backend.tuning_wanted.send_replace(tuning);
                 continue;
             }
             // Playback stays in order, lookups may overlap.
@@ -432,13 +469,13 @@ impl Backend {
     }
 
     async fn start_soloist(&self, volume: u16) -> Result<()> {
-        let equalizer = *self.equalizer_wanted.borrow();
-        let started = self.soloist.lock().await.ensure_running(volume, &equalizer);
+        let tuning = *self.tuning_wanted.borrow();
+        let started = self.soloist.lock().await.ensure_running(volume, &tuning);
         match started {
             Err(e) if e.is::<soloist::Expired>() => {
                 self.emit(Event::Notice("Getting the current Soloist".into()));
                 setup::install(true).await?;
-                self.soloist.lock().await.ensure_running(volume, &equalizer)
+                self.soloist.lock().await.ensure_running(volume, &tuning)
             }
             other => other,
         }
@@ -487,9 +524,9 @@ impl Backend {
     fn use_soloist(self: &Arc<Self>) {
         let backend = self.clone();
         tokio::spawn(async move {
-            let Some(Sound { volume, quality, levelling, .. }) = backend.sound.lock().await.clone() else { return };
+            let Some(Sound { volume, quality, .. }) = backend.sound.lock().await.clone() else { return };
             let started = backend.start_soloist(volume).await;
-            let stored = backend.store_sound(quality, levelling).await;
+            let stored = backend.store_quality(quality).await;
             for problem in [started, stored].into_iter().filter_map(Result::err) {
                 backend.emit(Event::Notice(problem.to_string()));
             }
@@ -501,15 +538,15 @@ impl Backend {
         Ok(slot.as_ref().ok_or_else(|| anyhow!("Not signed in"))?.session())
     }
 
-    async fn store_sound(&self, quality: Quality, levelling: bool) -> Result<()> {
+    async fn store_quality(&self, quality: Quality) -> Result<()> {
         let device = self.soloist_device().await?;
         let session = self.session().await?;
-        soloist::store_settings(&session, &device, quality, levelling).await
+        soloist::store_quality(&session, &device, quality).await
     }
 
     async fn connect(self: &Arc<Self>, sound: Sound) -> Result<()> {
         self.volume.store(sound.volume, Ordering::Relaxed);
-        self.equalizer_wanted.send_replace(sound.equalizer);
+        self.tuning_wanted.send_replace(sound.tuning);
         *self.sound.lock().await = Some(sound);
         let engine = self.start_engine().await?;
         *self.engine.lock().await = Some(engine);
@@ -676,10 +713,23 @@ impl Backend {
                 Err(e) => Event::ConnectFailed(e.to_string()),
             },
             Command::SetUpSoloist { key } => return self.set_up_soloist(key).await,
-            Command::SoundSettings { quality, levelling } => match self.store_sound(quality, levelling).await {
+            Command::Quality(quality) => match self.store_quality(quality).await {
                 Ok(()) => return,
                 Err(e) => Event::Notice(e.to_string()),
             },
+            Command::LookForUpdate => {
+                self.emit(Event::Update(UpdateState::Looking));
+                let found = self.look_for_update().await;
+                Event::Update(found.unwrap_or_else(|e| UpdateState::Failed(None, e.to_string())))
+            }
+            Command::InstallUpdate(release) => {
+                let report = |percent| self.emit(Event::Update(UpdateState::Fetching(release.clone(), percent)));
+                report(0);
+                Event::Update(match update::install(&release, report).await {
+                    Ok(()) => UpdateState::Ready,
+                    Err(e) => UpdateState::Failed(Some(release), e.to_string()),
+                })
+            }
             Command::Open(source) => {
                 let key = source.key();
                 match self.open(source).await {
@@ -701,6 +751,11 @@ impl Backend {
             other => self.edit(other).await.unwrap_or_else(|e| Event::Notice(e.to_string())),
         };
         self.emit(event);
+    }
+
+    async fn look_for_update(&self) -> Result<UpdateState> {
+        let Some(install) = Install::of_this_app() else { return Ok(UpdateState::Unknown) };
+        Ok(update::find(install).await?.map_or(UpdateState::Newest, UpdateState::Found))
     }
 
     async fn find_more(&self, text: &str, kind: Kind, offset: usize, limit: usize) -> Result<Found> {

@@ -12,7 +12,7 @@ use crate::{
     config::Config,
     equalizer::{self, BANDS, Gains, RANGE},
     glass,
-    soloist::{Crossfade, Quality, Soloist},
+    soloist::{Crossfade, Quality, Soloist, Tuning},
     theme, tray,
 };
 
@@ -25,11 +25,11 @@ impl Shell {
     pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let levelling = self.config.levelling;
         let qualities = Quality::ALL.into_iter().enumerate().map(|(ix, quality)| {
-            chip(("quality", ix), quality.label(), self.config.quality == quality).on_click(cx.listener(
+            option_chip(("quality", ix), quality.label(), self.config.quality == quality).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     this.config.quality = quality;
                     this.save_config();
-                    this.send_sound();
+                    this.send(Command::Quality(quality));
                     cx.notify();
                 },
             ))
@@ -40,7 +40,7 @@ impl Shell {
                 d.child(row(
                     "Sound on this computer",
                     "Not set up yet, music only plays on your other devices.",
-                    chip("set-up", "Set up", true).on_click(
+                    option_chip("set-up", "Set up", true).on_click(
                         cx.listener(|this, _: &ClickEvent, _, _| this.send(Command::SetUpSoloist { key: None })),
                     ),
                 ))
@@ -56,8 +56,7 @@ impl Shell {
                 "Evens out loud and quiet recordings.",
                 toggle("levelling", levelling).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.config.levelling = !levelling;
-                    this.save_config();
-                    this.send_sound();
+                    this.use_tuning();
                     cx.notify();
                 })),
             ));
@@ -108,7 +107,7 @@ impl Shell {
         let account = card("Account").child(row(
             "Spotify account",
             "Signing out stops the music on this computer.",
-            chip("sign-out", "Sign out", false)
+            option_chip("sign-out", "Sign out", false)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.send(Command::SignOut))),
         ));
 
@@ -117,12 +116,12 @@ impl Shell {
             .child(self.equalizer_card(cx))
             .child(look)
             .child(window)
+            .child(self.updates_card(cx))
             .child(account)
     }
 
-    fn send_sound(&self) {
-        let (quality, levelling) = (self.config.quality, self.config.levelling);
-        self.send(Command::SoundSettings { quality, levelling });
+    pub(super) fn tuning(&self) -> Tuning {
+        Tuning { levelling: self.config.levelling, equalizer: self.config.equalizer }
     }
 
     fn fade(&mut self, crossfade: Crossfade, cx: &mut Context<Self>) {
@@ -166,9 +165,9 @@ impl Shell {
     }
 
     /// Every change interrupts the music for a moment, so it waits until a point is let go.
-    fn use_equalizer(&self) {
+    fn use_tuning(&self) {
         self.save_config();
-        self.send(Command::Equalizer(self.config.equalizer));
+        self.send(Command::Tuning(self.tuning()));
     }
 
     fn set_band(&mut self, band: usize, gain: f32, cx: &mut Context<Self>) {
@@ -188,16 +187,16 @@ impl Shell {
         let settings = self.config.equalizer;
         let on = settings.on;
         let presets = equalizer::PRESETS.iter().enumerate().map(|(ix, (name, gains))| {
-            chip(("preset", ix), *name, on && settings.gains == *gains).on_click(cx.listener(
+            option_chip(("preset", ix), *name, on && settings.gains == *gains).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     this.tune(|s| *s = equalizer::Settings { on: true, gains: *gains }, cx);
-                    this.use_equalizer();
+                    this.use_tuning();
                 },
             ))
         });
         let switch = toggle("equalizer", on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.tune(|s| s.on = !on, cx);
-            this.use_equalizer();
+            this.use_tuning();
         }));
         let scale = div()
             .w(SCALE_WIDTH)
@@ -264,7 +263,7 @@ impl Shell {
                     if phase == DispatchPhase::Bubble {
                         shell.update(cx, |this, cx| {
                             this.held_band = None;
-                            this.use_equalizer();
+                            this.use_tuning();
                             cx.notify();
                         });
                     }
@@ -283,7 +282,7 @@ impl Shell {
                     let band = band_at(event.position.x, area.get());
                     if event.click_count == 2 {
                         this.set_band(band, 0., cx);
-                        this.use_equalizer();
+                        this.use_tuning();
                     } else {
                         this.held_band = Some(band);
                         this.set_band(band, gain_at(event.position.y, area.get()), cx);
@@ -321,7 +320,7 @@ impl Shell {
     }
 }
 
-fn card(title: &'static str) -> Div {
+pub(super) fn card(title: &'static str) -> Div {
     div()
         .flex_none()
         .p_5()
@@ -333,7 +332,8 @@ fn card(title: &'static str) -> Div {
         .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
 }
 
-fn row(title: &'static str, hint: &'static str, control: impl IntoElement) -> Div {
+pub(super) fn row(title: impl Into<SharedString>, hint: impl Into<SharedString>, control: impl IntoElement) -> Div {
+    let (title, hint) = (title.into(), hint.into());
     div()
         .flex()
         .items_center()
@@ -369,11 +369,11 @@ fn option(id: impl Into<gpui::ElementId>, active: bool) -> Stateful<Div> {
         .hover(|s| s.bg(theme::veil(0.09)))
 }
 
-fn chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+pub(super) fn option_chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
     option(id, active).child(label.into())
 }
 
-fn toggle(id: &'static str, on: bool) -> Stateful<Div> {
+pub(super) fn toggle(id: &'static str, on: bool) -> Stateful<Div> {
     let knob = div().size(px(16.)).rounded(px(5.)).bg(if on { theme::sheet(1.0) } else { theme::muted() });
     div()
         .id(id)

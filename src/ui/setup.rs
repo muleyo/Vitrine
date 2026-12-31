@@ -149,6 +149,6 @@ impl Shell {
     }
 }
 
-fn quiet_pill(id: &'static str, label: &'static str) -> gpui::Stateful<Div> {
+pub(super) fn quiet_pill(id: &'static str, label: &'static str) -> gpui::Stateful<Div> {
     pill(id, label).bg(theme::veil(0.12)).text_color(theme::text())
 }
